@@ -70,13 +70,13 @@ class ActionDispatcher(
     ): ApiResponse {
         // Normalize action name (handle both "action.tap" and "/action/tap" styles)
         val normalized = action.removePrefix("/action/").removePrefix("action.").removePrefix("/")
-        if (origin == Origin.WEBSOCKET_REVERSE && SmsBridgeApi.isBridgeCall(normalized, params)) {
-            return apiHandler.handleSmsBridge(normalized, params)
-        }
         // Phone-side pause gate (floating status ball): action RPCs are
         // rejected on-device while paused/stopped; read-only still passes.
         com.mobilerun.portal.core.ControlGate.checkAndRecord(normalized)?.let {
             return ApiResponse.Error(it)
+        }
+        if (origin == Origin.WEBSOCKET_REVERSE && SmsBridgeApi.isBridgeCall(normalized, params)) {
+            return apiHandler.handleSmsBridge(normalized, params)
         }
         return when (val method = normalized) {
             "tap" -> {
@@ -570,7 +570,9 @@ class ActionDispatcher(
             }
 
             "status" -> {
-                // Custom status-ball text from shark; also returns gate state.
+                // Custom status text from shark; also returns gate state.
+                // state="reply" shows text as a typewriter on the Siri
+                // overlay without changing the pause/stop phase.
                 val text = params.optString("text", "")
                 val state = params.optString("state", "working")
                 com.mobilerun.portal.core.ControlGate.onCustomStatus(text, state)
@@ -579,6 +581,7 @@ class ActionDispatcher(
                     JSONObject()
                         .put("phase", snap.phase.name.lowercase())
                         .put("label", snap.label)
+                        .put("reply", snap.reply)
                 )
             }
 

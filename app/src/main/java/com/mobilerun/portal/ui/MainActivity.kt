@@ -53,6 +53,7 @@ import com.mobilerun.portal.taskprompt.TaskPromptModelUiState
 import com.mobilerun.portal.ui.taskprompt.TaskPromptCardController
 import com.mobilerun.portal.ui.taskprompt.TaskDetailsActivity
 import com.mobilerun.portal.ui.taskprompt.TaskHistoryActivity
+import com.mobilerun.portal.core.SiriOverlayManager
 import com.mobilerun.portal.ui.settings.SettingsActivity
 import androidx.core.content.ContextCompat
 
@@ -74,6 +75,17 @@ import androidx.core.net.toUri
 class MainActivity : AppCompatActivity(), ConfigManager.ConfigChangeListener {
 
     private lateinit var binding: ActivityMainBinding
+    private var syncingSiriSwitch = false
+
+    private fun syncSiriSwitch() {
+        syncingSiriSwitch = true
+        try {
+            binding.toggleSiriOverlay.isChecked =
+                runCatching { SiriOverlayManager.isActive(this) }.getOrDefault(false)
+        } finally {
+            syncingSiriSwitch = false
+        }
+    }
     private lateinit var skydiveCard: SkydiveCard
 
     private var responseText: String = ""
@@ -312,6 +324,25 @@ class MainActivity : AppCompatActivity(), ConfigManager.ConfigChangeListener {
             MobilerunAccessibilityService.getInstance()?.refreshIsland()
         }
 
+        syncSiriSwitch()
+        binding.toggleSiriOverlay.setOnCheckedChangeListener { _, isChecked ->
+            if (syncingSiriSwitch) return@setOnCheckedChangeListener
+            statusBallPrefs.edit().putBoolean(SiriOverlayManager.PREF_ENABLED, isChecked).apply()
+            if (isChecked && !runCatching { Settings.canDrawOverlays(this) }.getOrDefault(false)) {
+                Toast.makeText(this, getString(R.string.siri_perm_needed), Toast.LENGTH_LONG).show()
+                runCatching {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:$packageName"),
+                        )
+                    )
+                }
+            }
+            MobilerunAccessibilityService.getInstance()?.refreshSiri()
+            MobilerunAccessibilityService.getInstance()?.refreshIsland()
+        }
+
         binding.btnResetOffset.setOnClickListener {
             val accessibilityService = MobilerunAccessibilityService.getInstance()
             if (accessibilityService != null) {
@@ -379,6 +410,10 @@ class MainActivity : AppCompatActivity(), ConfigManager.ConfigChangeListener {
         super.onResume()
         isTaskPromptVisible = true
         MobilerunAccessibilityService.getInstance()?.refreshIsland()
+        MobilerunAccessibilityService.getInstance()?.refreshSiri()
+        // Overlay permission may have just been granted in Settings; also
+        // reflect a fuse-off (pref cleared by the overlay after a failure).
+        syncSiriSwitch()
         // Update the status indicators when app resumes
         updateStatusIndicators()
         syncUIWithAccessibilityService()

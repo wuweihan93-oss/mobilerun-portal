@@ -749,4 +749,24 @@
     <string name="island_action_pause">Pause</string>
     <string name="island_action_resume">Resume</string>
     <string name="island_action_stop">Stop</string>
+
+    <string name="siri_label">Siri overlay (replaces island)</string>
+    <string name="siri_perm_needed">Allow display over other apps to show the waveform</string>
+    <string name="siri_compact_desc">Tap to pause or resume, hold to stop</string>
+    <string name="siri_stop">Stop</string>
+    <string name="siri_continue">Resume</string>
+    <string name="siri_close">Close</string>
+    <string name="siri_placeholder">Tell Muse what to do next…</string>
+    <string name="siri_send">Send</string>
+    <string name="siri_stalled">Waiting for a response</string>
+    <string name="siri_paused_status">Paused · Tap to resume</string>
+    <string name="siri_stopped_status">Stopped · Tap to resume</string>
+    <string name="siri_done">Done</string>
+    <string name="siri_error">Unable to continue</string>
+    <string name="siri_working">Working</string>
+    <string name="siri_header_paused">Muse · Paused</string>
+    <string name="siri_header_stopped">Muse · Stopped</string>
+    <string name="siri_header_working">Muse · Working</string>
+    <string name="siri_keyboard_failed">Tap the input field to show the keyboard</string>
+    <string name="siri_send_failed">Unable to send. Check your connection and retry.</string>
 </resources>

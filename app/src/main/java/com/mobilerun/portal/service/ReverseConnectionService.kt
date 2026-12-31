@@ -44,11 +44,11 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal fun shouldRedactReverseRequestPayload(normalizedMethod: String): Boolean =
-    normalizedMethod == "clipboard/set" || normalizedMethod == "app/deep-link" ||
+    normalizedMethod == "status" || normalizedMethod == "clipboard/set" || normalizedMethod == "app/deep-link" ||
         normalizedMethod == "app/deep-link/resolve" || normalizedMethod.startsWith("sms/")
 
 internal fun shouldRedactReverseResponsePayload(normalizedMethod: String): Boolean =
-    normalizedMethod == "clipboard/get" || normalizedMethod == "location/get" || normalizedMethod == "app/deep-link" ||
+    normalizedMethod == "status" || normalizedMethod == "clipboard/get" || normalizedMethod == "location/get" || normalizedMethod == "app/deep-link" ||
         normalizedMethod == "app/deep-link/resolve" || normalizedMethod.startsWith("sms/")
 
 internal enum class ReverseMediaRelease {

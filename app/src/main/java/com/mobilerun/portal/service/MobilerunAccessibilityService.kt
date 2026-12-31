@@ -29,6 +29,7 @@ import com.mobilerun.portal.config.ConfigManager
 import com.mobilerun.portal.input.MobilerunKeyboardIME
 import com.mobilerun.portal.ui.overlay.OverlayManager
 import com.mobilerun.portal.core.IslandNotificationManager
+import com.mobilerun.portal.core.SiriOverlayManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -213,6 +214,7 @@ class MobilerunAccessibilityService : AccessibilityService(), ConfigManager.Conf
 
     private lateinit var overlayManager: OverlayManager
     private var islandManager: IslandNotificationManager? = null
+    private var siriManager: SiriOverlayManager? = null
     private val screenBounds = Rect()
     private lateinit var configManager: ConfigManager
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -324,6 +326,7 @@ class MobilerunAccessibilityService : AccessibilityService(), ConfigManager.Conf
         Log.d(TAG, "Accessibility service connected and configured")
         connectedState.value = true
         refreshIsland()
+        refreshSiri()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -1614,6 +1617,8 @@ class MobilerunAccessibilityService : AccessibilityService(), ConfigManager.Conf
         // connection is gone, and release the read-gate thread. (Do NOT do this
         // in onInterrupt — interrupt is not an unbind.)
         Log.d(TAG, "Accessibility service unbound")
+        runCatching { siriManager?.stop() }
+        runCatching { islandManager?.stop() }
         endSkydive()
         if (instance === this) {
             instance = null
@@ -1630,6 +1635,7 @@ class MobilerunAccessibilityService : AccessibilityService(), ConfigManager.Conf
      */
     fun refreshIsland() {
         mainHandler.post {
+            if (instance !== this) return@post
             runCatching {
                 if (islandManager == null) islandManager = IslandNotificationManager(this)
                 islandManager?.start()
@@ -1637,9 +1643,40 @@ class MobilerunAccessibilityService : AccessibilityService(), ConfigManager.Conf
         }
     }
 
+    /**
+     * Start the Siri-style top overlay. Same hard rule as the island: the
+     * accessibility service must never crash because of it. The manager
+     * itself fuses off (pref cleared, no retry) on any window failure.
+     */
+    fun refreshSiri() {
+        mainHandler.post {
+            if (instance !== this) return@post
+            runCatching {
+                // A fused manager stays dead; only an explicit user re-enable
+                // (pref back on) earns a fresh instance.
+                if (siriManager?.isFused() == true &&
+                    SiriOverlayManager.isEnabled(this)
+                ) {
+                    siriManager = null
+                }
+                if (siriManager == null) siriManager = SiriOverlayManager(this)
+                siriManager?.start()
+            }.onFailure {
+                runCatching { siriManager?.stop() }
+                siriManager = null
+                runCatching {
+                    getSharedPreferences(SiriOverlayManager.PREFS, MODE_PRIVATE).edit()
+                        .putBoolean(SiriOverlayManager.PREF_ENABLED, false).apply()
+                }
+                Log.w(TAG, "siri refresh failed, continuing without it", it)
+            }
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         islandManager?.stop()
+        runCatching { siriManager?.stop() }
         endSkydive()
         mainHandler.removeCallbacks(recordAudioRecheck)
         stopPeriodicUpdates()

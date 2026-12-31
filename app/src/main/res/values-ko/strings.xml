@@ -749,4 +749,24 @@
     <string name="island_action_pause">일시정지</string>
     <string name="island_action_resume">재개</string>
     <string name="island_action_stop">중지</string>
+
+    <string name="siri_label">Siri 오버레이 (알림 대신 표시)</string>
+    <string name="siri_perm_needed">파형을 표시하려면 다른 앱 위에 표시를 허용하세요</string>
+    <string name="siri_compact_desc">탭하여 일시정지 또는 재개, 길게 눌러 중지</string>
+    <string name="siri_stop">중지</string>
+    <string name="siri_continue">재개</string>
+    <string name="siri_close">닫기</string>
+    <string name="siri_placeholder">Muse에게 다음 작업을 알려 주세요…</string>
+    <string name="siri_send">보내기</string>
+    <string name="siri_stalled">응답 대기 중</string>
+    <string name="siri_paused_status">일시정지 · 탭하여 재개</string>
+    <string name="siri_stopped_status">중지됨 · 탭하여 재개</string>
+    <string name="siri_done">완료</string>
+    <string name="siri_error">계속할 수 없습니다</string>
+    <string name="siri_working">작업 중</string>
+    <string name="siri_header_paused">Muse · 일시정지</string>
+    <string name="siri_header_stopped">Muse · 중지됨</string>
+    <string name="siri_header_working">Muse · 작업 중</string>
+    <string name="siri_keyboard_failed">키보드를 열려면 입력란을 탭하세요</string>
+    <string name="siri_send_failed">전송 실패. 연결을 확인하고 다시 시도하세요</string>
 </resources>

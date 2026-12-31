@@ -748,4 +748,24 @@
     <string name="island_action_pause">暂停</string>
     <string name="island_action_resume">恢复</string>
     <string name="island_action_stop">停止</string>
+
+    <string name="siri_label">Siri 悬浮界面（优先于通知岛）</string>
+    <string name="siri_perm_needed">请允许在其他应用上层显示悬浮波形</string>
+    <string name="siri_compact_desc">轻点暂停或恢复，长按停止</string>
+    <string name="siri_stop">停止</string>
+    <string name="siri_continue">继续</string>
+    <string name="siri_close">收起</string>
+    <string name="siri_placeholder">告诉 Muse 下一步…</string>
+    <string name="siri_send">发送</string>
+    <string name="siri_stalled">正在等待页面响应</string>
+    <string name="siri_paused_status">已暂停 · 轻点恢复</string>
+    <string name="siri_stopped_status">已停止 · 轻点恢复</string>
+    <string name="siri_done">已完成</string>
+    <string name="siri_error">暂时无法继续</string>
+    <string name="siri_working">正在操作</string>
+    <string name="siri_header_paused">Muse · 已暂停操控</string>
+    <string name="siri_header_stopped">Muse · 已停止操控</string>
+    <string name="siri_header_working">Muse · 正在操作</string>
+    <string name="siri_keyboard_failed">请轻点输入框打开键盘</string>
+    <string name="siri_send_failed">发送失败，请检查连接后重试</string>
 </resources>

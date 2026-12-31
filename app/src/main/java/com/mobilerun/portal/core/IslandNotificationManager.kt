@@ -35,19 +35,23 @@ class IslandNotificationManager(private val context: Context) {
     private var cachedMuseIntent: Intent? = null
     private var museLookupDone = false
 
-    private val listener: (ControlGate.Snapshot) -> Unit = { snap ->
-        handler.post { runCatching { render(snap) } }
+    private val listener: (ControlGate.Snapshot) -> Unit = {
+        handler.post { runCatching { render(ControlGate.snapshot()) } }
     }
 
     private val stallTicker = object : Runnable {
         override fun run() {
+            if (!started) return
             runCatching { render(ControlGate.snapshot()) }
             handler.postDelayed(this, 1000)
         }
     }
 
     fun start() {
-        if (started) return
+        if (started) {
+            runCatching { render(ControlGate.snapshot()) }
+            return
+        }
         started = true
         runCatching {
             ensureChannel()
@@ -55,7 +59,7 @@ class IslandNotificationManager(private val context: Context) {
             handler.post(stallTicker)
             render(ControlGate.snapshot())
         }.onFailure {
-            started = false
+            stop()
             Log.w(TAG, "island start failed", it)
         }
     }
@@ -92,7 +96,14 @@ class IslandNotificationManager(private val context: Context) {
         if (!started) return
         val enabled = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getBoolean(PREF_ENABLED, true)
-        if (!enabled || snap.phase == ControlGate.Phase.IDLE) {
+        // Siri overlay on duty -> island goes silent to avoid double display.
+        // If the overlay fuses off (pref cleared) or permission is missing,
+        // the island automatically resumes on the next tick.
+        val siriActive = runCatching { SiriOverlayManager.isActive(context) }
+            .getOrDefault(false)
+        if (!enabled || siriActive || snap.phase == ControlGate.Phase.IDLE ||
+            SiriLogic.doneExpired(snap, System.currentTimeMillis(), DONE_LINGER_MS)
+        ) {
             if (lastPostedKey.isNotEmpty()) {
                 notificationManager().cancel(NOTIFICATION_ID)
                 lastPostedKey = ""
@@ -106,18 +117,6 @@ class IslandNotificationManager(private val context: Context) {
         if (key == lastPostedKey) return
         notificationManager().notify(NOTIFICATION_ID, build(snap, stalled))
         lastPostedKey = key
-        if (snap.phase == ControlGate.Phase.DONE) {
-            handler.postDelayed({
-                runCatching {
-                    if (ControlGate.snapshot().phase == ControlGate.Phase.DONE &&
-                        lastPostedKey == key
-                    ) {
-                        notificationManager().cancel(NOTIFICATION_ID)
-                        lastPostedKey = ""
-                    }
-                }
-            }, DONE_LINGER_MS)
-        }
     }
 
     private fun build(snap: ControlGate.Snapshot, stalled: Boolean): android.app.Notification {
@@ -161,7 +160,7 @@ class IslandNotificationManager(private val context: Context) {
         when (snap.phase) {
             ControlGate.Phase.PAUSED, ControlGate.Phase.STOPPED -> builder.addAction(
                 0, context.getString(R.string.island_action_resume),
-                actionPendingIntent(ACTION_TOGGLE_PAUSE, 1),
+                actionPendingIntent(ACTION_RESUME, 3),
             )
             ControlGate.Phase.WORKING, ControlGate.Phase.ERROR -> {
                 builder.addAction(
@@ -210,7 +209,8 @@ class IslandNotificationManager(private val context: Context) {
                             snap.phase == ControlGate.Phase.STOPPED
                         ) R.string.island_action_resume else R.string.island_action_pause,
                     ),
-                    actionPendingIntent(ACTION_TOGGLE_PAUSE, 1),
+                    if (snap.phase == ControlGate.Phase.PAUSED || snap.phase == ControlGate.Phase.STOPPED)
+                        actionPendingIntent(ACTION_RESUME, 3) else actionPendingIntent(ACTION_TOGGLE_PAUSE, 1),
                 ).build(),
             )
             putParcelable(
@@ -285,6 +285,7 @@ class IslandNotificationManager(private val context: Context) {
         const val PREFS = "portal_prefs"
         const val PREF_ENABLED = "island_enabled"
         const val ACTION_TOGGLE_PAUSE = "com.mobilerun.portal.action.ISLAND_TOGGLE_PAUSE"
+        const val ACTION_RESUME = "com.mobilerun.portal.action.ISLAND_RESUME"
         const val ACTION_STOP = "com.mobilerun.portal.action.ISLAND_STOP"
         private const val PIC_KEY = "miui.focus.pic_imageText"
         private const val STALL_MS = 5000L
@@ -345,7 +346,8 @@ class IslandActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         runCatching {
             when (intent?.action) {
-                IslandNotificationManager.ACTION_TOGGLE_PAUSE -> ControlGate.togglePause()
+                IslandNotificationManager.ACTION_TOGGLE_PAUSE -> ControlGate.pause()
+                IslandNotificationManager.ACTION_RESUME -> ControlGate.resumeLocally()
                 IslandNotificationManager.ACTION_STOP -> ControlGate.stop()
             }
         }

@@ -7,7 +7,7 @@ package com.mobilerun.portal.core
  * while paused or stopped, action RPCs are rejected before dispatch;
  * read-only methods (state/version/time/packages/status) still pass so
  * shark can observe and report. Stop is a hard latch: it stays until the
- * user taps resume on the ball or shark explicitly sends status resume.
+ * user resumes locally. Remote resume only releases PAUSED.
  *
  * The action log keeps only action types (never input text), in memory.
  */
@@ -20,6 +20,10 @@ object ControlGate {
         val label: String,
         val lastActionAtMs: Long,
         val log: List<String>,
+        /** Latest shark reply text for the Siri overlay (state="reply"). */
+        val reply: String = "",
+        val replyAtMs: Long = 0L,
+        val doneAtMs: Long = 0L,
     )
 
     private val ACTION_METHODS = setOf(
@@ -27,6 +31,9 @@ object ControlGate {
         "keyboard/input", "input", "keyboard/clear", "clear",
         "keyboard/key", "key", "clipboard/set", "install",
         "stream/start", "sms/send", "files/upload", "files/delete",
+        "overlay/set-visible", "screen/keepAwake/set", "cloud/reconnectAfterRestart/set",
+        "triggers/rules/save", "triggers/rules/delete", "triggers/rules/setEnabled",
+        "triggers/rules/test", "triggers/runs/delete", "triggers/runs/clear",
         "files/push", "files/fetch",
     )
 
@@ -54,6 +61,9 @@ object ControlGate {
     private var phase = Phase.IDLE
     private var label = ""
     private var lastActionAtMs = 0L
+    private var doneAtMs = 0L
+    private var reply = ""
+    private var replyAtMs = 0L
     private val log = ArrayDeque<String>()
     private val listeners = mutableListOf<(Snapshot) -> Unit>()
 
@@ -102,11 +112,22 @@ object ControlGate {
         notify(snap)
     }
 
-    /** Custom status from shark: state = working|done|error|idle|resume. */
+    /**
+     * Custom status from shark: state = working|done|error|idle|resume|reply.
+     * "reply" only stores display text for the Siri overlay typewriter; it
+     * never changes phase (a reply must not resume a user pause/stop latch)
+     * and does not count as action progress for stall detection.
+     */
     fun onCustomStatus(text: String, state: String, nowMs: Long = System.currentTimeMillis()) {
         val snap = synchronized(lock) {
+            if (phase == Phase.STOPPED && state != "reply") return
+            if (phase == Phase.PAUSED && state != "reply" && state != "resume") return
             when (state) {
-                "done" -> { phase = Phase.DONE; label = text.ifEmpty { "完成" } }
+                "reply" -> {
+                    reply = SiriLogic.truncateReply(text)
+                    replyAtMs = maxOf(nowMs, replyAtMs + 1)
+                }
+                "done" -> { doneAtMs = nowMs; phase = Phase.DONE; label = text.ifEmpty { "完成" } }
                 "error" -> { phase = Phase.ERROR; label = text.ifEmpty { "出错了" } }
                 "idle" -> { phase = Phase.IDLE; label = text }
                 "resume" -> {
@@ -128,8 +149,14 @@ object ControlGate {
         notify(snap)
     }
 
-    fun togglePause() {
+    fun pause() = changePause(true)
+    fun resumeLocally() = changePause(false)
+    fun togglePause() = changePause(null)
+
+    private fun changePause(pause: Boolean?) {
         val snap = synchronized(lock) {
+            val locked = phase == Phase.PAUSED || phase == Phase.STOPPED
+            if (pause == locked) return
             phase = when (phase) {
                 Phase.PAUSED, Phase.STOPPED -> Phase.IDLE
                 else -> Phase.PAUSED
@@ -151,7 +178,8 @@ object ControlGate {
 
     fun snapshot(): Snapshot = synchronized(lock) { snapshotLocked() }
 
-    private fun snapshotLocked() = Snapshot(phase, label, lastActionAtMs, log.toList())
+    private fun snapshotLocked() =
+        Snapshot(phase, label, lastActionAtMs, log.toList(), reply, replyAtMs, doneAtMs)
 
     fun addListener(l: (Snapshot) -> Unit) { synchronized(lock) { listeners.add(l) } }
     fun removeListener(l: (Snapshot) -> Unit) { synchronized(lock) { listeners.remove(l) } }
@@ -164,5 +192,6 @@ object ControlGate {
     /** Test-only reset. */
     fun resetForTest() = synchronized(lock) {
         phase = Phase.IDLE; label = ""; lastActionAtMs = 0L; log.clear()
+        reply = ""; replyAtMs = 0L; doneAtMs = 0L
     }
 }
