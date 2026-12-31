@@ -351,6 +351,7 @@ class TriggerCoreTest {
         )
         val intentionallyUnmapped = setOf(
             EventType.NOTIFICATION,
+            EventType.STATE_CHANGED,
             EventType.SMS_SEND_STATE_CHANGED,
             EventType.PING,
             EventType.PONG,

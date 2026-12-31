@@ -222,7 +222,9 @@ class ActionDispatcher(
 
             "state" -> {
                 val filter = params.optBoolean("filter", false)
-                apiHandler.getStateFull(filter)
+                val fresh = params.optBoolean("fresh", false)
+                val compact = params.optBoolean("compact", false)
+                apiHandler.getStateFull(filter, fresh, compact)
             }
 
             "version" -> {

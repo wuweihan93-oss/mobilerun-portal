@@ -180,6 +180,7 @@ object TriggerRuntime {
         EventType.SMS_RECEIVED -> TriggerSource.SMS_RECEIVED
         // Protocol/legacy/status members that never fire triggers.
         EventType.NOTIFICATION,
+        EventType.STATE_CHANGED,
         EventType.SMS_SEND_STATE_CHANGED,
         EventType.PING,
         EventType.PONG,

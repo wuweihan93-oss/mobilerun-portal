@@ -832,7 +832,7 @@ class ReverseConnectionService : Service() {
         val manager = getSystemService(NotificationManager::class.java) ?: return
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Reverse Connection",
+            getString(R.string.notification_reverse_connection_channel),
             NotificationManager.IMPORTANCE_LOW
         )
         manager.createNotificationChannel(channel)

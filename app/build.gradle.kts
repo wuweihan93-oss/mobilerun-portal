@@ -46,6 +46,13 @@ android {
     }
 
     buildTypes {
+        // Fork: debug builds install side-by-side with official Portal
+        // (com.mobilerun.portal.shark) so settings/reverse-connection
+        // config of the official install are preserved during testing.
+        debug {
+            applicationIdSuffix = ".shark"
+            versionNameSuffix = "-shark-cache"
+        }
         release {
             isMinifyEnabled = false
             signingConfig = signingConfigs.getByName("release")

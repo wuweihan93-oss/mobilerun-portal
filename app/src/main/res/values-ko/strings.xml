@@ -548,6 +548,7 @@
     <string name="settings_app_language">앱 언어</string>
     <string name="language_name_english">영어</string>
     <string name="language_name_korean">한국어</string>
+    <string name="language_name_chinese">중국어</string>
     <string name="settings_automation">자동화</string>
     <string name="trigger_editor_battery_threshold">배터리 기준값</string>
     <string name="trigger_rules_clear_all">모두 지우기</string>
@@ -718,4 +719,20 @@
     <string name="skydive_error_connection">ChatGPT와의 연결이 끊어졌습니다</string>
     <string name="skydive_error_share_stopped">화면 공유가 중지되었습니다</string>
     <string name="skydive_error_time_limit">30분이 지나 Skydive가 중지되었습니다</string>
+
+    <!-- Notifications (formerly hardcoded) -->
+    <string name="notification_app_install_title">앱 설치</string>
+    <string name="notification_install_results_channel">설치 결과</string>
+    <string name="notification_start_streaming_channel">스트리밍 시작</string>
+    <string name="notification_start_screen_streaming_title">화면 스트리밍 시작</string>
+    <string name="notification_tap_allow_cloud_sharing">탭하여 클라우드 화면 공유 허용</string>
+    <string name="notification_portal_active_title">Portal 실행 중</string>
+    <string name="notification_no_a11y_mode">접근성 없는 모드</string>
+    <string name="notification_portal_service_channel">Portal 서비스</string>
+    <string name="notification_reverse_connection_channel">역방향 연결</string>
+    <string name="notification_screen_streaming_channel">화면 스트리밍</string>
+    <string name="notification_screen_streaming_active_title">화면 스트리밍 중</string>
+    <string name="notification_sharing_your_screen">Mobilerun Portal이 화면을 공유하고 있습니다</string>
+    <string name="notification_stop_streaming_action">스트리밍 중지</string>
+    <string name="notification_local_connection_channel">로컬 연결</string>
 </resources>

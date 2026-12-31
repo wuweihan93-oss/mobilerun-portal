@@ -1,5 +1,7 @@
 package com.mobilerun.portal.service
 
+import com.mobilerun.portal.R
+
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -240,7 +242,7 @@ class ScreenCaptureService : Service() {
     private fun createNotificationChannel() {
         val serviceChannel = NotificationChannel(
             CHANNEL_ID,
-            "Screen Streaming",
+            getString(R.string.notification_screen_streaming_channel),
             NotificationManager.IMPORTANCE_LOW
         )
         val manager = getSystemService(NotificationManager::class.java)
@@ -259,12 +261,12 @@ class ScreenCaptureService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Screen Streaming Active")
-            .setContentText("Mobilerun Portal is sharing your screen")
+            .setContentTitle(getString(R.string.notification_screen_streaming_active_title))
+            .setContentText(getString(R.string.notification_sharing_your_screen))
             .setSmallIcon(android.R.drawable.ic_menu_camera) // Use a better icon if available
             .addAction(
                 android.R.drawable.ic_menu_close_clear_cancel,
-                "Stop Streaming",
+                getString(R.string.notification_stop_streaming_action),
                 stopPendingIntent
             )
             .setPriority(NotificationCompat.PRIORITY_LOW)

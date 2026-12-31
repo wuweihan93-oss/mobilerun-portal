@@ -1,5 +1,7 @@
 package com.mobilerun.portal.api
 
+import com.mobilerun.portal.R
+
 import android.accessibilityservice.AccessibilityService
 import android.app.ActivityOptions
 import android.app.ActivityManager
@@ -115,6 +117,15 @@ class ApiHandler(
 
     // Bounds a11y reads so a wedged binder can't hang HTTP workers.
     private val a11yReads = A11yReadGate()
+
+    init {
+        // Cache + push fork: let StateCache rebuild snapshots in the
+        // background before the first explicit state RPC arrives.
+        // runCatching: unit tests construct ApiHandler with mocked repos.
+        if (runCatching { stateRepo.hasAccessibilityService }.getOrDefault(false)) {
+            com.mobilerun.portal.core.StateCache.builder = { f -> buildStateFullCombined(f) }
+        }
+    }
 
     /** Release the a11y read gate's dedicated thread. Call on service teardown. */
     fun close() {
@@ -290,21 +301,44 @@ class ApiHandler(
         return ApiResponse.Success(combined.toString())
     }
 
-    fun getStateFull(filter: Boolean): ApiResponse =
-        a11yReads.wrap("state_full:filter=$filter", A11Y_READ_TIMEOUT_MS) { getStateFullUncached(filter) }
+    fun getStateFull(filter: Boolean, fresh: Boolean = false, compact: Boolean = false): ApiResponse {
+        // Cache + push fork: serve the background-rebuilt snapshot when it
+        // meets the freshness contract in StateCache; fresh=true always
+        // builds live (safety-critical verification). Falls through to the
+        // original gated live read when no snapshot can be produced.
+        requireAccessibilityService()?.let { return it }
+        if (stateRepo.hasAccessibilityService) {
+            com.mobilerun.portal.core.StateCache.builder = { f -> buildStateFullCombined(f) }
+        }
+        com.mobilerun.portal.core.StateCache.serve(filter, fresh)?.let {
+            return ApiResponse.RawObject(
+                if (compact) com.mobilerun.portal.core.CompactState.compact(it) else it,
+            )
+        }
+        if (fresh) return ApiResponse.Error("fresh state read failed")
+        val live = a11yReads.wrap("state_full:filter=$filter", A11Y_READ_TIMEOUT_MS) {
+            getStateFullUncached(filter)
+        }
+        if (compact && live is ApiResponse.RawObject) {
+            return ApiResponse.RawObject(com.mobilerun.portal.core.CompactState.compact(live.json))
+        }
+        return live
+    }
+
+    private fun buildStateFullCombined(filter: Boolean): JSONObject? {
+        if (!stateRepo.hasAccessibilityService) return null
+        val tree = stateRepo.getFullTree(filter) ?: return null
+        return JSONObject().apply {
+            put("a11y_tree", tree)
+            put("phone_state", JsonBuilders.phoneStateToJson(stateRepo.getPhoneState()))
+            put("device_context", stateRepo.getDeviceContext())
+        }
+    }
 
     private fun getStateFullUncached(filter: Boolean): ApiResponse {
         requireAccessibilityService()?.let { return it }
-        val tree = stateRepo.getFullTree(filter)
+        val combined = buildStateFullCombined(filter)
             ?: return ApiResponse.Error("No active window or root filtered out")
-        val phoneStateJson = JsonBuilders.phoneStateToJson(stateRepo.getPhoneState())
-        val deviceContext = stateRepo.getDeviceContext()
-
-        val combined = JSONObject().apply {
-            put("a11y_tree", tree)
-            put("phone_state", phoneStateJson)
-            put("device_context", deviceContext)
-        }
         return ApiResponse.RawObject(combined)
     }
 
@@ -1784,7 +1818,7 @@ class ApiHandler(
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             INSTALL_NOTIFICATION_CHANNEL_ID,
-            "Install Results",
+            context.getString(R.string.notification_install_results_channel),
             NotificationManager.IMPORTANCE_HIGH,
         )
         nm.createNotificationChannel(channel)
@@ -1797,7 +1831,7 @@ class ApiHandler(
 
         val notification = NotificationCompat.Builder(context, INSTALL_NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(icon)
-            .setContentTitle("App install")
+            .setContentTitle(context.getString(R.string.notification_app_install_title))
             .setContentText(message)
             .setStyle(NotificationCompat.BigTextStyle().bigText(message))
             .setAutoCancel(true)
@@ -2169,7 +2203,7 @@ class ApiHandler(
             val channelId = "stream_start_channel"
             val channel = NotificationChannel(
                 channelId,
-                "Start Streaming",
+                context.getString(R.string.notification_start_streaming_channel),
                 NotificationManager.IMPORTANCE_HIGH
             )
             val notificationManager = context.getSystemService(NotificationManager::class.java)
@@ -2177,8 +2211,8 @@ class ApiHandler(
 
             val notification = NotificationCompat.Builder(context, channelId)
                 .setSmallIcon(android.R.drawable.ic_menu_camera)
-                .setContentTitle("Start Screen Streaming")
-                .setContentText("Tap to allow cloud screen sharing")
+                .setContentTitle(context.getString(R.string.notification_start_screen_streaming_title))
+                .setContentText(context.getString(R.string.notification_tap_allow_cloud_sharing))
                 .setContentIntent(pendingIntent)
                 .setAutoCancel(true)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)

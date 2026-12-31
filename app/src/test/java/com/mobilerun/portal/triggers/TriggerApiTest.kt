@@ -203,6 +203,7 @@ class TriggerApiTest {
                 "POWER_CONNECTED",
                 "POWER_DISCONNECTED",
                 "USER_PRESENT",
+                "STATE_CHANGED",
                 "NETWORK_CONNECTED",
                 "NETWORK_TYPE_CHANGED",
                 "SMS_RECEIVED",

@@ -394,8 +394,17 @@ class MobilerunAccessibilityService : AccessibilityService(), ConfigManager.Conf
         when (event?.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
-            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
-                // Use a faster handling instead of clearing elements
+            AccessibilityEvent.TYPE_VIEW_SCROLLED,
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_FOCUSED,
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                // Cache + push fork: invalidate the cached state snapshot and
+                // schedule a debounced background rebuild (only while the
+                // reverse connection is up; see StateCache).
+                com.mobilerun.portal.core.StateCache.markDirty(
+                    currentPackageName,
+                    currentActivityName,
+                )
             }
         }
     }
@@ -1323,7 +1332,7 @@ class MobilerunAccessibilityService : AccessibilityService(), ConfigManager.Conf
         val manager = getSystemService(NotificationManager::class.java) ?: return
         val channel = NotificationChannel(
             LOCAL_WS_NOTIFICATION_CHANNEL_ID,
-            "Local Connection",
+            getString(R.string.notification_local_connection_channel),
             NotificationManager.IMPORTANCE_LOW,
         )
         manager.createNotificationChannel(channel)
