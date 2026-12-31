@@ -294,23 +294,22 @@ class MainActivity : AppCompatActivity(), ConfigManager.ConfigChangeListener {
 
         val statusBallPrefs = getSharedPreferences("portal_prefs", MODE_PRIVATE)
         binding.toggleStatusBall.isChecked =
-            statusBallPrefs.getBoolean("status_ball_enabled", true)
+            statusBallPrefs.getBoolean("island_enabled", true)
         binding.toggleStatusBall.setOnCheckedChangeListener { _, isChecked ->
-            statusBallPrefs.edit().putBoolean("status_ball_enabled", isChecked).apply()
-            if (isChecked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
-                !Settings.canDrawOverlays(this)
+            statusBallPrefs.edit().putBoolean("island_enabled", isChecked).apply()
+            if (isChecked && Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED
             ) {
-                Toast.makeText(this, getString(R.string.status_ball_perm_needed), Toast.LENGTH_LONG).show()
+                Toast.makeText(this, getString(R.string.island_perm_needed), Toast.LENGTH_LONG).show()
                 runCatching {
                     startActivity(
-                        Intent(
-                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                            Uri.parse("package:$packageName"),
-                        )
+                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                            .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
                     )
                 }
             }
-            MobilerunAccessibilityService.getInstance()?.refreshStatusBall()
+            MobilerunAccessibilityService.getInstance()?.refreshIsland()
         }
 
         binding.btnResetOffset.setOnClickListener {
@@ -379,7 +378,7 @@ class MainActivity : AppCompatActivity(), ConfigManager.ConfigChangeListener {
     override fun onResume() {
         super.onResume()
         isTaskPromptVisible = true
-        MobilerunAccessibilityService.getInstance()?.refreshStatusBall()
+        MobilerunAccessibilityService.getInstance()?.refreshIsland()
         // Update the status indicators when app resumes
         updateStatusIndicators()
         syncUIWithAccessibilityService()

@@ -735,6 +735,18 @@
     <string name="notification_sharing_your_screen">Mobilerun Portal이 화면을 공유하고 있습니다</string>
     <string name="notification_stop_streaming_action">스트리밍 중지</string>
     <string name="notification_local_connection_channel">로컬 연결</string>
-    <string name="status_ball_label">상태 볼 (일시정지 버튼)</string>
-    <string name="status_ball_perm_needed">상태 볼을 표시하려면 다른 앱 위에 표시를 허용하세요</string>
+    <string name="island_label">슈퍼 아일랜드 상태 (일시정지 버튼)</string>
+    <string name="island_perm_needed">아일랜드에 표시하려면 알림을 허용하세요</string>
+    <string name="island_channel">shark 제어 상태</string>
+    <string name="island_channel_desc">shark가 이 휴대폰에서 무엇을 하는지 표시, 일시정지/중지 가능</string>
+    <string name="island_title_working">shark 제어 중</string>
+    <string name="island_title_stalled">연결 지연</string>
+    <string name="island_title_paused">일시정지됨</string>
+    <string name="island_title_stopped">중지됨</string>
+    <string name="island_title_done">완료</string>
+    <string name="island_title_error">오류 발생</string>
+    <string name="island_recent">최근: %1$s</string>
+    <string name="island_action_pause">일시정지</string>
+    <string name="island_action_resume">재개</string>
+    <string name="island_action_stop">중지</string>
 </resources>

@@ -5,9 +5,6 @@
     <!-- MediaPipe asks for API 28; it is only used by Skydive, which needs Android 11. -->
     <uses-sdk tools:overrideLibrary="com.google.mediapipe.tasks.audio,com.google.mediapipe.tasks.core" />
 
-    <!-- Permission to draw over other apps -->
-    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-
     <!-- External storage access for file operations -->
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
@@ -206,6 +203,11 @@
             android:authorities="${applicationId}"
             android:enabled="true"
             android:exported="true"></provider>
+
+        <receiver
+            android:name=".core.IslandActionReceiver"
+            android:enabled="true"
+            android:exported="false" />
 
         <receiver
             android:name=".service.LocalWsNotificationActionReceiver"

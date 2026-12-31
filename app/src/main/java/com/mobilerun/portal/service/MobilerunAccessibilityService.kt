@@ -28,7 +28,7 @@ import com.mobilerun.portal.core.StateRepository
 import com.mobilerun.portal.config.ConfigManager
 import com.mobilerun.portal.input.MobilerunKeyboardIME
 import com.mobilerun.portal.ui.overlay.OverlayManager
-import com.mobilerun.portal.ui.overlay.StatusOverlayManager
+import com.mobilerun.portal.core.IslandNotificationManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -212,7 +212,7 @@ class MobilerunAccessibilityService : AccessibilityService(), ConfigManager.Conf
     }
 
     private lateinit var overlayManager: OverlayManager
-    private var statusOverlayManager: StatusOverlayManager? = null
+    private var islandManager: IslandNotificationManager? = null
     private val screenBounds = Rect()
     private lateinit var configManager: ConfigManager
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -323,7 +323,7 @@ class MobilerunAccessibilityService : AccessibilityService(), ConfigManager.Conf
 
         Log.d(TAG, "Accessibility service connected and configured")
         connectedState.value = true
-        refreshStatusBall()
+        refreshIsland()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -1624,40 +1624,22 @@ class MobilerunAccessibilityService : AccessibilityService(), ConfigManager.Conf
     }
 
     /**
-     * Show/hide the floating status ball per pref + overlay permission.
-     * Hard rule: the accessibility service must never crash because of the
-     * ball. Every step is guarded and deferred off the connect path; any
-     * failure just leaves the ball hidden.
+     * Start/stop the Super Island status notification. Hard rule: the
+     * accessibility service must never crash because of it; any failure
+     * just leaves the status notification off.
      */
-    fun refreshStatusBall() {
+    fun refreshIsland() {
         mainHandler.post {
             runCatching {
-                val enabled = getSharedPreferences("portal_prefs", MODE_PRIVATE)
-                    .getBoolean("status_ball_enabled", true)
-                if (enabled) {
-                    if (statusOverlayManager == null) {
-                        statusOverlayManager = StatusOverlayManager(this)
-                    }
-                    val shown = statusOverlayManager?.show() == true
-                    if (!shown) {
-                        // Circuit breaker: a ball that cannot show (no overlay
-                        // permission / WindowManager failure) disables itself
-                        // instead of retrying on every reconnect.
-                        getSharedPreferences("portal_prefs", MODE_PRIVATE).edit()
-                            .putBoolean("status_ball_enabled", false).apply()
-                        Log.w(TAG, "status ball could not show; disabled until re-enabled in app")
-                    }
-                } else {
-                    statusOverlayManager?.hide()
-                }
-                Unit
-            }.onFailure { Log.w(TAG, "status ball refresh failed, continuing without it", it) }
+                if (islandManager == null) islandManager = IslandNotificationManager(this)
+                islandManager?.start()
+            }.onFailure { Log.w(TAG, "island refresh failed, continuing without it", it) }
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        statusOverlayManager?.hide()
+        islandManager?.stop()
         endSkydive()
         mainHandler.removeCallbacks(recordAudioRecheck)
         stopPeriodicUpdates()
