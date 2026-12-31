@@ -3,11 +3,13 @@ package com.mobilerun.portal.core
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.After
 import org.junit.Before
 import org.junit.Test
 
 class ControlGateTest {
     @Before fun setUp() = ControlGate.resetForTest()
+    @After fun tearDown() = ControlGate.resetForTest()
 
     @Test fun pauseRejectsActionsButAllowsReads() {
         ControlGate.togglePause()
