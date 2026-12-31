@@ -2,13 +2,17 @@ package com.mobilerun.portal.core
 
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
+import android.animation.TimeInterpolator
 import android.animation.ValueAnimator
 import android.content.Context
 import android.content.Intent
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -28,7 +32,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
-import android.view.animation.PathInterpolator
+import android.view.animation.LinearInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -36,149 +40,76 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.mobilerun.portal.R
+import com.mobilerun.portal.core.SiriLogic.WAVE_HEIGHT_DP
+import com.mobilerun.portal.core.SiriLogic.WAVE_WIDTH_DP
 import com.mobilerun.portal.service.ReverseConnectionService
 import com.mobilerun.portal.ui.SiriInputActivity
 import java.util.UUID
-import kotlin.math.PI
-import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.sin
 
-/** Visual character of the waveform, mapped from ControlGate phases. */
-enum class SiriWaveMode { WORKING, STALLED, PAUSED, STOPPED, DONE, ERROR }
+private const val COMPACT_WIDTH_DP = WAVE_WIDTH_DP + 16f
+private const val COMPACT_HEIGHT_DP = WAVE_HEIGHT_DP + 28f
 
-/**
- * 23 rounded bars, multi-sine organic motion, dual-layer glow.
- * Paused/stopped freeze the exact current sample (compressed, greyed);
- * done converges to a short green line. Frame loop only runs while the
- * mode actually moves.
- */
+/** Three continuous, tapered paths. All geometry below is in dp relative to the centre. */
 class WaveformView(context: Context, private val fail: (Throwable) -> Unit) : View(context) {
+    private companion object {
+        const val SEGMENTS = 80
+        const val RADIUS = SiriLogic.MARBLE_RADIUS_DP
+    }
 
-    var mode: SiriWaveMode = SiriWaveMode.WORKING
+    private val motion = SiriLogic.RibbonMotion()
+    private val hidden: Boolean
+        get() = isAttachedToWindow && (!isShown || windowVisibility != VISIBLE)
+
+    var mode: SiriWaveMode
+        get() = motion.mode
         set(value) {
-            if (field == value) return
-            frozenHeights = null
-            field = value
-            when (value) {
-                SiriWaveMode.PAUSED, SiriWaveMode.STOPPED -> freeze()
-                SiriWaveMode.DONE -> startDone()
-                SiriWaveMode.ERROR -> {
-                    stopLoop(); invalidate()
-                }
-                else -> {
-                    startLoop()
-                }
-            }
+            if (motion.mode == value) return
+            motion.mode = value
+            if (hidden) motion.settle()
+            startLoop()
             invalidate()
         }
 
-    private val density = resources.displayMetrics.density
-    private fun dp(v: Float): Float = v * density
-
-    private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        strokeCap = Paint.Cap.ROUND
-        style = Paint.Style.STROKE
-    }
-    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        strokeCap = Paint.Cap.ROUND
-        style = Paint.Style.STROKE
-    }
-
-    private var phaseSec = 0.0
-    private var lastFrameMs = 0L
-    private var displayAmplitude = 1f
-    private var pulse = 0f
-    private var frozenHeights: FloatArray? = null
-    private var freezeScale = 1f
-    private var doneProgress = 0f
     private var looping = false
-    private var freezeAnimator: ValueAnimator? = null
-    private var doneAnimator: ValueAnimator? = null
-
+    private var lastFrameNs = 0L
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
-            runCatching { advance(frameTimeNanos) }.onFailure(fail)
-        }
-
-        private fun advance(frameTimeNanos: Long) {
-            if (!looping) return
-            val nowMs = frameTimeNanos / 1_000_000
-            val dtMs = if (lastFrameMs == 0L) 16L else (nowMs - lastFrameMs).coerceIn(1, 100)
-            lastFrameMs = nowMs
-            val speed = when (mode) {
-                SiriWaveMode.WORKING -> 1.0
-                SiriWaveMode.STALLED -> 0.28
-                else -> 0.0
-            }
-            phaseSec += dtMs / 1000.0 * speed
-            // 55ms low-pass toward the mode amplitude.
-            val target = targetAmplitude()
-            val k = 1f - exp(-dtMs / 55f)
-            displayAmplitude += (target - displayAmplitude) * k
-            if (pulse > 0f) pulse = max(0f, pulse - dtMs / 180f)
-            if (pulse < 0.01f) pulse = 0f
-            invalidate()
-            Choreographer.getInstance().postFrameCallback(this)
+            runCatching {
+                if (!looping) return
+                val dt = if (lastFrameNs == 0L) 0f else {
+                    ((frameTimeNanos - lastFrameNs) / 1_000_000f).coerceIn(0f, 100f)
+                }
+                lastFrameNs = frameTimeNanos
+                val enabled = ValueAnimator.areAnimatorsEnabled()
+                if (enabled) motion.advance(dt) else motion.settle()
+                invalidate()
+                if (enabled && motion.needsFrame) {
+                    Choreographer.getInstance().postFrameCallback(this)
+                } else {
+                    stopLoop()
+                }
+            }.onFailure(fail)
         }
     }
 
-    private fun targetAmplitude(): Float = when (mode) {
-        SiriWaveMode.WORKING -> 1f
-        SiriWaveMode.STALLED -> 0.32f
-        SiriWaveMode.ERROR -> 0.36f
-        else -> 0.5f
-    }
-
-    /** Energy pulse when a fresh action arrives from shark. */
     fun pulse() {
-        if (mode != SiriWaveMode.WORKING && mode != SiriWaveMode.STALLED) return
-        pulse = 1f
+        if (hidden) return
+        motion.pulse()
         startLoop()
     }
 
-    private fun freeze() {
-        stopLoop()
-        doneAnimator?.cancel()
-        // Capture the exact current sample, then compress it to 50%.
-        frozenHeights = FloatArray(SiriLogic.BAR_COUNT) { i ->
-            SiriLogic.barHeightDp(i, phaseSec, displayAmplitude, pulse)
-        }
-        freezeAnimator?.cancel()
-        freezeScale = 1f
-        freezeAnimator = ValueAnimator.ofFloat(1f, 0.5f).apply {
-            duration = 180
-            interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
-            addUpdateListener { anim ->
-                runCatching { freezeScale = anim.animatedValue as Float; invalidate() }.onFailure(fail)
-            }
-            start()
-        }
-    }
-
-    private fun startDone() {
-        stopLoop()
-        frozenHeights = null
-        doneAnimator?.cancel()
-        doneProgress = 0f
-        doneAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 440
-            interpolator = PathInterpolator(0.32f, 0f, 0.18f, 1f)
-            addUpdateListener { anim ->
-                runCatching { doneProgress = anim.animatedValue as Float; invalidate() }.onFailure(fail)
-            }
-            start()
-        }
-    }
-
     fun startLoop() {
-        if (looping || !isAttachedToWindow || !isShown || !ValueAnimator.areAnimatorsEnabled()) return
-        if (mode == SiriWaveMode.PAUSED || mode == SiriWaveMode.STOPPED ||
-            mode == SiriWaveMode.DONE || mode == SiriWaveMode.ERROR
-        ) return
+        if (looping || !isAttachedToWindow || hidden) return
+        if (!ValueAnimator.areAnimatorsEnabled()) {
+            motion.settle()
+            invalidate()
+            return
+        }
+        if (!motion.needsFrame) return
         looping = true
-        lastFrameMs = 0L
+        lastFrameNs = 0L
         Choreographer.getInstance().postFrameCallback(frameCallback)
     }
 
@@ -190,45 +121,74 @@ class WaveformView(context: Context, private val fail: (Throwable) -> Unit) : Vi
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         runCatching { startLoop() }.onFailure(fail)
-
     }
 
     override fun onVisibilityAggregated(isVisible: Boolean) {
         super.onVisibilityAggregated(isVisible)
-        runCatching { if (isVisible) startLoop() else stopLoop() }.onFailure(fail)
+        runCatching {
+            if (isVisible) {
+                startLoop()
+            } else {
+                stopLoop()
+                // Compact is hidden partway through the input transition. Don't reveal a half-fold.
+                motion.settle()
+                invalidate()
+            }
+        }.onFailure(fail)
     }
 
     override fun onDetachedFromWindow() {
-        runCatching {
-            stopLoop()
-            freezeAnimator?.cancel()
-            doneAnimator?.cancel()
-        }.onFailure(fail)
+        runCatching { stopLoop() }.onFailure(fail)
         super.onDetachedFromWindow()
     }
 
-    private fun barColor(index: Int): Int {
-        val u = index / (SiriLogic.BAR_COUNT - 1f)
-        val drift = (0.12 * sin(phaseSec * 2 * PI / 8.0)).toFloat()
-        val spectrum = SiriLogic.spectrumColor(u, drift)
-        val edgeDim = 0.62f + 0.38f * (1f - kotlin.math.abs(u - 0.5f) * 2f)
-        val base = when (mode) {
-            SiriWaveMode.WORKING -> spectrum
-            SiriWaveMode.STALLED ->
-                SiriLogic.mixColor(spectrum, 0xFFF2CA78.toInt(), 0.75f)
-            SiriWaveMode.PAUSED, SiriWaveMode.STOPPED -> SiriLogic.mixColor(
-                0xFFA0A3AF.toInt(), 0xFF777B88.toInt(), u,
-            )
-            SiriWaveMode.DONE -> SiriLogic.mixColor(
-                0xFF82DDB3.toInt(), 0xFFB0EDCC.toInt(), u,
-            )
-            SiriWaveMode.ERROR -> SiriLogic.mixColor(
-                0xFFF18D96.toInt(), 0xFFCF6674.toInt(), u,
-            )
+    /** Increased during window and panel transitions, independently of the motion clock. */
+    var softness = 0f
+        set(value) {
+            if (field == value) return
+            field = value
+            invalidate()
         }
-        val alpha = (255 * edgeDim).toInt().coerceIn(0, 255)
-        return (alpha shl 24) or (base and 0x00FFFFFF)
+
+    private val density = resources.displayMetrics.density
+    private val sampleX = FloatArray(SEGMENTS + 1) { 2f * it / SEGMENTS - 1f }
+    private val taper = FloatArray(sampleX.size) { SiriLogic.spindle(sampleX[it]) }
+    private val pulseSamples = FloatArray(sampleX.size)
+    private val centres = FloatArray(sampleX.size)
+    private val band = Path()
+    private val middle = Path()
+    private val core = Path()
+    private val matrix = Matrix()
+    private fun gradients(core: Boolean) = Array(SiriLogic.ribbons.size) {
+        LinearGradient(0f, 0f, 1f, 0f, SiriLogic.spectrumStops(core), null, Shader.TileMode.CLAMP)
     }
+    private val bodyGradients = gradients(core = false)
+    private val coreGradients = gradients(core = true)
+    private val silk = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val glow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL_AND_STROKE
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val sweep = LinearGradient(
+        -1f, 0f, 1f, 0f,
+        intArrayOf(0x003096FF, 0x632794FF, 0xD050DFEC.toInt(), 0x557646F9, 0x007646F9),
+        null, Shader.TileMode.CLAMP,
+    )
+    private val sweepPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = sweep }
+
+    private fun halo(inner: Int, outer: Int) = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG).apply {
+        shader = RadialGradient(
+            0f, 0f, WAVE_HEIGHT_DP / 2f,
+            intArrayOf(inner, outer, outer and 0xFFFFFF),
+            floatArrayOf(0f, 0.62f, 1f), Shader.TileMode.CLAMP,
+        )
+    }
+
+    private val openingHalo = halo(0x1428206F, 0x603D4EDD)
+    private val completionHalo = halo(0x242CE890, 0x9A0ACC87.toInt())
+    private val errorHalo = halo(0x62920730, 0x50AC0530)
 
     override fun onDraw(canvas: Canvas) {
         runCatching { drawContent(canvas) }.onFailure(fail)
@@ -236,48 +196,155 @@ class WaveformView(context: Context, private val fail: (Throwable) -> Unit) : Vi
 
     private fun drawContent(canvas: Canvas) {
         super.onDraw(canvas)
-        val totalWidth = dp(112f)
-        val startX = (width - totalWidth) / 2f
-        val centerY = height / 2f
-        val step = totalWidth / SiriLogic.BAR_COUNT
-        barPaint.strokeWidth = dp(3f)
-        glowPaint.strokeWidth = dp(9f)
+        val opacity = motion.opacity
+        if (opacity <= 0f || width == 0 || height == 0) return
+        val save = canvas.save()
+        canvas.translate(width / 2f, height / 2f)
+        val scale = min(density, min(width / COMPACT_WIDTH_DP, height / WAVE_HEIGHT_DP))
+        canvas.scale(scale, scale)
+        canvas.translate(motion.errorShiftDp, 0f)
+        val travel = motion.transition
+        val breath = 1f + 0.042f * travel - 0.035f * motion.waitingBreath
+        canvas.scale(breath, breath)
+        drawAtmosphere(canvas, opacity, travel)
 
-        if (mode == SiriWaveMode.DONE && doneProgress > 0.75f) {
-            // Converged: one quiet 40x4dp green line.
-            val lineW = dp(40f)
-            val cx = startX + totalWidth / 2f
-            barPaint.color = 0xFF82DDB3.toInt()
-            barPaint.strokeWidth = dp(4f)
-            glowPaint.color = 0x2482DDB3
-            canvas.drawLine(cx - lineW / 2, centerY, cx + lineW / 2, centerY, glowPaint)
-            canvas.drawLine(cx - lineW / 2, centerY, cx + lineW / 2, centerY, barPaint)
-            return
+        for (i in sampleX.indices) pulseSamples[i] = motion.pulseAt(sampleX[i])
+        for (index in SiriLogic.ribbons.indices) drawRibbon(canvas, index, opacity, travel)
+        canvas.restoreToCount(save)
+    }
+
+    private fun drawAtmosphere(canvas: Canvas, opacity: Float, travel: Float) {
+        val p = SiriLogic.clamp01(motion.progress)
+        val shell = (1f - SiriLogic.ease(p / 0.42f)) * opacity
+        if (shell > 0f) {
+            // Uniform translucent depth and a single faint contour. Nothing specular.
+            val radius = RADIUS + 6f * SiriLogic.ease(p / 0.52f)
+            fill.color = 0xFF0A1025.toInt()
+            fill.alpha = (64f * shell).toInt()
+            canvas.drawCircle(0f, 0f, radius, fill)
+            ring(canvas, radius, 0xFF92A0BB.toInt(), 0.23f * shell, 0.7f)
+        }
+        if (travel > 0f) {
+            val light = travel * opacity
+            drawHalo(canvas, openingHalo, light)
+            ring(canvas, 22f + 8f * p, 0xFF627EFF.toInt(), 0.32f * light, 1.25f - 0.75f * p)
+        }
+        val error = motion.amount(SiriWaveMode.ERROR)
+        if (error > 0f) drawHalo(canvas, errorHalo, error * opacity)
+        if (motion.bloom > 0f) drawHalo(canvas, completionHalo, opacity * motion.bloom)
+        if (motion.ringAlpha > 0f) {
+            val wave = motion.ringProgress
+            val radius = 17f + 14f * wave
+            val light = motion.ringAlpha * opacity
+            ring(canvas, radius, 0xFF1DEA9D.toInt(), 0.18f * light, 4f)
+            ring(canvas, radius, 0xFFF0C769.toInt(), 0.64f * light, 1.35f - 0.88f * wave)
+        }
+    }
+
+    private fun drawHalo(canvas: Canvas, paint: Paint, alpha: Float) {
+        paint.alpha = (255f * alpha).toInt()
+        canvas.drawCircle(0f, 0f, WAVE_HEIGHT_DP / 2f, paint)
+    }
+
+    private fun ring(canvas: Canvas, radius: Float, color: Int, alpha: Float, width: Float) {
+        outline.color = color
+        outline.alpha = (255f * alpha).toInt()
+        outline.strokeWidth = width
+        canvas.drawCircle(0f, 0f, radius, outline)
+    }
+
+    private fun trace(path: Path, span: Float, halfWidth: Float) {
+        path.rewind()
+        path.moveTo(-span, centres[0])
+        for (i in 1..SEGMENTS) path.lineTo(sampleX[i] * span, centres[i] - taper[i] * halfWidth)
+        for (i in SEGMENTS - 1 downTo 0) path.lineTo(sampleX[i] * span, centres[i] + taper[i] * halfWidth)
+        path.close()
+    }
+
+    private fun drawRibbon(canvas: Canvas, index: Int, opacity: Float, travel: Float) {
+        val ribbon = SiriLogic.ribbons[index]
+        val open = SiriLogic.ribbonProgress(motion.progress, index)
+        val span = SiriLogic.halfSpanDp(ribbon, open)
+        val width = SiriLogic.halfWidthDp(ribbon, open)
+        // Allow the span to overshoot. Keep vertical excursions inside the drawing area.
+        val shape = SiriLogic.clamp01(open)
+        for (i in sampleX.indices) {
+            centres[i] = SiriLogic.ribbonYDp(
+                ribbon, sampleX[i], shape, motion.phaseSec, motion.speed, pulseSamples[i],
+            )
+        }
+        trace(band, span, width)
+        trace(middle, span, 0.66f * width)
+        trace(core, span, 0.29f * width)
+
+        val drift = SiriLogic.colorDrift(ribbon, motion.colorSec)
+        val shaderWidth = 3f * span
+        matrix.setScale(shaderWidth, 1f)
+        matrix.postTranslate(-shaderWidth * (0.5f + drift), 0f)
+        val bodyShader = bodyGradients[index]
+        val coreShader = coreGradients[index]
+        bodyShader.setLocalMatrix(matrix)
+        coreShader.setLocalMatrix(matrix)
+
+        val front = index == SiriLogic.ribbons.lastIndex
+        val alpha = opacity * if (front) 1f else 0.78f
+        val tint = motion.tint
+        val tone = Color.alpha(tint) / 255f
+        val middleColor = SiriLogic.spectrumColor(0.5f, drift, core = true)
+        glow.color = SiriLogic.mixColor(middleColor, tint, tone)
+        // Two translucent widths give the out-of-focus silhouette without a blur pass.
+        val haze = softness + 0.45f * travel + if (front) 0f else 0.12f
+        val radiance = alpha * (1f - motion.amount(SiriWaveMode.STOPPED))
+        glow.alpha = ((13f + 20f * haze) * radiance).toInt()
+        glow.strokeWidth = 3.5f + 3.5f * shape + 7f * haze
+        canvas.drawPath(band, glow)
+        glow.alpha = ((28f + 32f * haze) * radiance).toInt()
+        glow.strokeWidth = 1.5f + 2.8f * haze
+        canvas.drawPath(band, glow)
+
+        val flash = travel * alpha * (1f - 0.65f * tone)
+        if (flash > 0f) {
+            val shift = 0.82f * travel
+            val save = canvas.save()
+            canvas.translate(-0.5f * shift, -shift)
+            fill.color = 0xFF2446FF.toInt()
+            fill.alpha = (94f * flash).toInt()
+            canvas.drawPath(band, fill)
+            canvas.translate(shift, 2f * shift)
+            fill.color = 0xFFDD1645.toInt()
+            fill.alpha = (76f * flash).toInt()
+            canvas.drawPath(band, fill)
+            canvas.restoreToCount(save)
         }
 
-        for (i in 0 until SiriLogic.BAR_COUNT) {
-            var hDp = frozenHeights?.get(i)?.let { 4f + (it - 4f) * freezeScale }
-                ?: SiriLogic.barHeightDp(
-                    i,
-                    if (mode == SiriWaveMode.ERROR) 1.7 else phaseSec,
-                    if (mode == SiriWaveMode.ERROR) targetAmplitude() else displayAmplitude,
-                    pulse,
-                )
-            var x = startX + step * (i + 0.5f)
-            if (mode == SiriWaveMode.DONE) {
-                // Sides converge to centre, staggered by distance.
-                val dist = kotlin.math.abs(i - 11) / 11f
-                val local = SiriLogic.clamp01((doneProgress - dist * 0.35f) / 0.65f)
-                val cx = startX + totalWidth / 2f
-                x += (cx - x) * local
-                hDp = 4f + (hDp - 4f) * (1f - local)
-            }
-            val half = dp(hDp) / 2f
-            val color = barColor(i)
-            glowPaint.color = (0x29 shl 24) or (color and 0x00FFFFFF)
-            barPaint.color = color
-            canvas.drawLine(x, centerY - half, x, centerY + half, glowPaint)
-            canvas.drawLine(x, centerY - half, x, centerY + half, barPaint)
+        val focus = alpha * (1f - 0.74f * softness)
+        val edgeTint = SiriLogic.mixColor(0xFF040619.toInt(), tint, 0.44f)
+        drawLayer(canvas, band, bodyShader, focus, edgeTint, tone)
+        drawLayer(canvas, middle, coreShader, focus * 0.46f, tint, tone)
+        drawLayer(canvas, core, coreShader, focus * (1f - 0.8f * softness), tint, tone)
+        if (flash > 0f) {
+            matrix.setScale(0.44f * span, 1f)
+            matrix.postTranslate((shape - 0.5f) * 2.9f * span, 0f)
+            sweep.setLocalMatrix(matrix)
+            sweepPaint.alpha = (178f * flash).toInt()
+            canvas.drawPath(band, sweepPaint)
+        }
+    }
+
+    private fun drawLayer(
+        canvas: Canvas, path: Path, shader: Shader, alpha: Float, tint: Int, tone: Float,
+    ) {
+        // Compensate for SRC_OVER so the two draws have the same total opacity throughout.
+        val overlay = alpha * tone
+        if (tone < 1f) {
+            silk.shader = shader
+            silk.alpha = (255f * (alpha - overlay) / (1f - overlay)).toInt()
+            canvas.drawPath(path, silk)
+        }
+        if (overlay > 0f) {
+            fill.color = tint
+            fill.alpha = (255f * overlay).toInt()
+            canvas.drawPath(path, fill)
         }
     }
 }
@@ -329,7 +396,7 @@ class VeilView(context: Context, private val fail: (Throwable) -> Unit) : View(c
  * Touch pass-through design (two windows):
  *  - Veil window: full width, top strip only, FLAG_NOT_TOUCHABLE — it can
  *    never intercept a touch, so the app underneath keeps working.
- *  - Interactive window: only as big as the current hot zone (168x88dp
+ *  - Interactive window: only as big as the current hot zone (256x92dp
  *    compact, full-width strip when expanded) with FLAG_NOT_TOUCH_MODAL.
  *    Everything outside that rectangle reaches the app below untouched.
  * This avoids relying on per-pixel alpha touch pass-through, which Android
@@ -382,6 +449,10 @@ class SiriOverlayManager(private val context: Context) {
 
     private var morphAnimator: ValueAnimator? = null
     private var veilAnimator: ValueAnimator? = null
+    private var presenceAnimator: ValueAnimator? = null
+    private val linear = LinearInterpolator()
+    private val panelSpring = TimeInterpolator { t -> SiriLogic.springFraction(t * t) }
+    private val boundedSpring = TimeInterpolator { t -> SiriLogic.clamp01(panelSpring.getInterpolation(t)) }
     private fun guarded(block: () -> Unit) {
         if (started) breaker.guard(block)
     }
@@ -524,6 +595,8 @@ class SiriOverlayManager(private val context: Context) {
 
     private fun overlayType(): Int = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
 
+    private fun compactWidthPx(): Int = min(dp(COMPACT_WIDTH_DP), screenWidthPx())
+
     private fun ensureWindows() {
         if (rootView != null) return
         val veil = VeilView(context, ::fuse)
@@ -547,7 +620,7 @@ class SiriOverlayManager(private val context: Context) {
         }
         val root = buildRoot()
         val rParams = WindowManager.LayoutParams(
-            dp(168f), dp(88f),
+            compactWidthPx(), dp(COMPACT_HEIGHT_DP),
             overlayType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -576,6 +649,9 @@ class SiriOverlayManager(private val context: Context) {
         handler.removeCallbacks(dismissReply)
         runCatching { cancelMorph() }
         runCatching { veilAnimator?.cancel() }
+        runCatching { presenceAnimator?.cancel() }
+        presenceAnimator = null
+        runCatching { replyText?.animate()?.cancel() }
         runCatching { waveform?.stopLoop() }
         runCatching { rootView?.animate()?.cancel() }
         runCatching { veilView?.animate()?.cancel() }
@@ -615,7 +691,7 @@ class SiriOverlayManager(private val context: Context) {
         }
         root.setBackgroundColor(Color.TRANSPARENT)
 
-        // --- compact: waveform + status, the 168x88 hot zone
+        // The entire compact window is the tap/long-press target.
         val wave = WaveformView(context, ::fuse)
         waveform = wave
         val status = textView(13f, 0xFFBCBDC7.toInt(), medium = true).apply {
@@ -628,13 +704,16 @@ class SiriOverlayManager(private val context: Context) {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             contentDescription = context.getString(R.string.siri_compact_desc)
-            addView(wave, LinearLayout.LayoutParams(dp(168f), dp(40f)))
+            addView(
+                wave,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(WAVE_HEIGHT_DP)),
+            )
             addView(
                 status,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { topMargin = dp(6f) },
+                ).apply { topMargin = dp(4f) },
             )
             setOnClickListener { onCompactTap() }
             setOnLongClickListener { onCompactLongPress() }
@@ -644,7 +723,7 @@ class SiriOverlayManager(private val context: Context) {
             compact,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
+                dp(COMPACT_HEIGHT_DP),
                 Gravity.TOP or Gravity.CENTER_HORIZONTAL,
             ),
         )
@@ -826,11 +905,12 @@ class SiriOverlayManager(private val context: Context) {
             return
         }
         if (!visible) showWindows()
+        // Retarget before the pulse, including the first action after a pause or stall.
+        updateCompact(snap)
         if (snap.lastActionAtMs > lastActionAtMs) {
             lastActionAtMs = snap.lastActionAtMs
-            if (snap.phase == ControlGate.Phase.WORKING) waveform?.pulse()
+            if (waveform?.mode == SiriWaveMode.WORKING) waveform?.pulse()
         }
-        updateCompact(snap)
         updateExpandedHeader(snap)
     }
 
@@ -849,12 +929,10 @@ class SiriOverlayManager(private val context: Context) {
     }
 
     private fun updateCompact(snap: ControlGate.Snapshot) {
-        waveform?.mode = waveModeFor(snap)
-        val stalled = SiriLogic.isStalled(
-            snap.phase, snap.lastActionAtMs, System.currentTimeMillis(),
-        )
+        val waveMode = waveModeFor(snap)
+        waveform?.mode = waveMode
         val text = when {
-            stalled -> context.getString(R.string.siri_stalled)
+            waveMode == SiriWaveMode.STALLED -> context.getString(R.string.siri_stalled)
             snap.phase == ControlGate.Phase.PAUSED ->
                 context.getString(R.string.siri_paused_status)
             snap.phase == ControlGate.Phase.STOPPED ->
@@ -873,7 +951,8 @@ class SiriOverlayManager(private val context: Context) {
                 tv.animate().cancel()
                 tv.alpha = 0.3f
                 tv.translationY = dpF(3f)
-                tv.animate().alpha(1f).translationY(0f).setDuration(140).start()
+                tv.animate().alpha(1f).translationY(0f).setDuration(240)
+                    .setInterpolator(boundedSpring).start()
             }
         }
         if (mode == UiMode.COMPACT) animateVeil(veilHeightFor(snap), chat = 0f)
@@ -931,20 +1010,60 @@ class SiriOverlayManager(private val context: Context) {
 
     // ------------------------------------------------------------ show / hide
 
+    private fun updateSoftness() {
+        waveform?.softness = 1f - (rootView?.alpha ?: 1f) * (compactBox?.alpha ?: 1f)
+    }
+
+    private fun animatePresence(root: View, entering: Boolean) {
+        presenceAnimator?.cancel()
+        val fromAlpha = root.alpha
+        val fromScale = root.scaleX
+        val fromY = root.translationY
+        val toScale = if (entering) 1f else 0.85f
+        val toY = if (entering) 0f else -dpF(5f)
+        presenceAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = if (entering) 480 else 320
+            interpolator = linear
+            addUpdateListener { anim ->
+                guarded {
+                    val t = anim.animatedFraction
+                    val spring = SiriLogic.springFraction(if (entering) t else t * t)
+                    val fade = SiriLogic.ease(if (entering) t * 1.65f else t * 1.12f)
+                    root.alpha = SiriLogic.lerp(fromAlpha, if (entering) 1f else 0f, fade)
+                    root.scaleX = SiriLogic.lerp(fromScale, toScale, spring)
+                    root.scaleY = root.scaleX
+                    root.translationY = SiriLogic.lerp(fromY, toY, spring)
+                    updateSoftness()
+                }
+            }
+            start()
+        }
+    }
+
     private fun showWindows() {
-        if (rootView != null && !visible) teardownWindows()
+        // A new action may arrive during the short IDLE fade. Keep the live spring and its velocity.
+        val returning = rootView != null && !visible && mode == UiMode.COMPACT &&
+            expandedBox?.visibility == View.GONE && compactBox?.visibility == View.VISIBLE
+        if (returning) {
+            hideGeneration++
+            veilView?.animate()?.cancel()
+            compactBox?.isEnabled = true
+        } else if (rootView != null && !visible) {
+            teardownWindows()
+        }
         ensureWindows()
         visible = true
         val veil = veilView ?: return
         val root = rootView ?: return
-        veil.alpha = 0f
-        root.alpha = 0f
-        root.translationY = -dpF(8f)
-        root.scaleX = if (mode == UiMode.COMPACT) 0.68f else 1f
-        veil.animate().alpha(1f).setDuration(280)
-            .setInterpolator(PathInterpolator(0.22f, 1f, 0.36f, 1f)).start()
-        root.animate().alpha(1f).translationY(0f).scaleX(1f).setDuration(320)
-            .setInterpolator(PathInterpolator(0.22f, 1f, 0.36f, 1f)).start()
+        if (!returning) {
+            veil.alpha = 0f
+            root.alpha = 0f
+            root.translationY = -dpF(7f)
+            root.scaleX = 0.82f
+            root.scaleY = 0.82f
+        }
+        veil.animate().alpha(1f).setDuration(380).setInterpolator(boundedSpring).start()
+        animatePresence(root, entering = true)
         waveform?.startLoop()
     }
 
@@ -965,10 +1084,9 @@ class SiriOverlayManager(private val context: Context) {
             return
         }
         compactBox?.isEnabled = false
-        root.animate().alpha(0f).translationY(-dpF(4f)).setDuration(220)
-            .setInterpolator(PathInterpolator(0.4f, 0f, 1f, 1f)).start()
-        veil.animate().alpha(0f).setDuration(320)
-            .setInterpolator(PathInterpolator(0.4f, 0f, 1f, 1f))
+        animatePresence(root, entering = false)
+        veil.animate().alpha(0f).setDuration(360)
+            .setInterpolator(boundedSpring)
             .withEndAction { finish() }.start()
         // Safety: never leave a ghost window if the animator is interrupted.
         handler.postDelayed({ if (!visible) finish() }, 450)
@@ -982,14 +1100,17 @@ class SiriOverlayManager(private val context: Context) {
         if (fromH == targetHeight && fromBoost == chat) return
         veilAnimator?.cancel()
         veilAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 300
-            interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+            duration = 380
+            interpolator = boundedSpring
             addUpdateListener { anim ->
                 guarded {
-                    val f = anim.animatedValue as Float
-                    params.height = (fromH + (targetHeight - fromH) * f).toInt()
+                    val f = anim.animatedFraction
+                    val height = (fromH + (targetHeight - fromH) * f).toInt()
                     veil.chatBoost = fromBoost + (chat - fromBoost) * f
-                    windowManager.updateViewLayout(veil, params)
+                    if (height != params.height) {
+                        params.height = height
+                        windowManager.updateViewLayout(veil, params)
+                    }
                 }
             }
             start()
@@ -1069,6 +1190,17 @@ class SiriOverlayManager(private val context: Context) {
         updateExpandedHeader(ControlGate.snapshot())
     }
 
+    private fun updatePanelBounds(
+        root: View, params: WindowManager.LayoutParams, width: Int, height: Int, y: Int,
+    ) {
+        // During spring settling, transforms still change after the hot zone has reached its bounds.
+        if (params.width == width && params.height == height && params.y == y) return
+        params.width = width
+        params.height = height
+        params.y = y
+        windowManager.updateViewLayout(root, params)
+    }
+
     private fun morphToExpanded(onDone: () -> Unit = {}) {
         ensureWindows()
         if (!visible) showWindows()
@@ -1076,9 +1208,20 @@ class SiriOverlayManager(private val context: Context) {
         val params = rootParams ?: return
         val compact = compactBox ?: return
         val expanded = expandedBox ?: return
+        if (expanded.visibility != View.VISIBLE) {
+            expanded.alpha = 0f
+            expanded.translationY = dpF(9f)
+            expanded.scaleX = 0.90f
+            expanded.scaleY = 0.90f
+        }
         expanded.visibility = View.VISIBLE
-        expanded.alpha = 0f
-        expanded.translationY = dpF(6f)
+        val panelAlpha = expanded.alpha
+        val panelY = expanded.translationY
+        val panelScale = expanded.scaleX
+        val compactAlpha = compact.alpha
+        val compactScale = compact.scaleX
+        val waveScale = waveform?.scaleY ?: 1f
+        val waveY = waveform?.translationY ?: 0f
         compact.visibility = View.VISIBLE
         animateVeil(veilHeightFor(ControlGate.snapshot()), chat = 1f)
 
@@ -1090,21 +1233,27 @@ class SiriOverlayManager(private val context: Context) {
         val toY = statusBarHeightPx()
         cancelMorph()
         morphAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 420
-            interpolator = PathInterpolator(0.65f, 0f, 0.35f, 1f)
+            duration = 480
+            interpolator = panelSpring
             addUpdateListener { anim ->
                 guarded {
-                    val f = anim.animatedValue as Float
-                    params.width = (fromW + (toW - fromW) * f).toInt()
-                    params.height = (fromH + (toH - fromH) * f).toInt()
-                    params.y = (fromY + (toY - fromY) * f).toInt()
-                    compact.alpha = 1f - f
-                    compact.scaleX = 1f + f * (toW / dpF(112f) - 1f)
-                    waveform?.scaleY = max(0.08f, 1f - 2f * f)
-                    waveform?.translationY = dpF(24f) * f
-                    expanded.alpha = f
-                    expanded.translationY = dpF(6f) * (1f - f)
-                    windowManager.updateViewLayout(root, params)
+                    val spring = anim.animatedFraction
+                    // Only the visual transforms rebound. Never grow the interactive window past its target.
+                    val f = SiriLogic.clamp01(spring)
+                    compact.alpha = compactAlpha * (1f - f)
+                    compact.scaleX = SiriLogic.lerp(compactScale, toW / dpF(WAVE_WIDTH_DP), f)
+                    // Preserve the old 3.2 dp fold and its centre at y = 44 dp.
+                    waveform?.scaleY = SiriLogic.lerp(waveScale, 3.2f / WAVE_HEIGHT_DP, f * f)
+                    waveform?.translationY = SiriLogic.lerp(waveY, dpF(44f - WAVE_HEIGHT_DP / 2f), f)
+                    updateSoftness()
+                    expanded.alpha = SiriLogic.lerp(panelAlpha, 1f, f)
+                    expanded.translationY = panelY * (1f - spring)
+                    expanded.scaleX = SiriLogic.lerp(panelScale, 1f, spring)
+                    expanded.scaleY = expanded.scaleX
+                    updatePanelBounds(
+                        root, params, (fromW + (toW - fromW) * f).toInt(),
+                        (fromH + (toH - fromH) * f).toInt(), (fromY + (toY - fromY) * f).toInt(),
+                    )
                 }
             }
             addListener(object : AnimatorListenerAdapter() {
@@ -1113,8 +1262,11 @@ class SiriOverlayManager(private val context: Context) {
                         compact.visibility = View.GONE
                         compact.alpha = 1f
                         compact.scaleX = 1f
+                        compact.scaleY = 1f
                         expanded.alpha = 1f
                         expanded.translationY = 0f
+                        expanded.scaleX = 1f
+                        expanded.scaleY = 1f
                         onDone()
                         resizeExpanded()
                     }
@@ -1137,31 +1289,51 @@ class SiriOverlayManager(private val context: Context) {
         val params = rootParams ?: return
         val compact = compactBox ?: return
         val expanded = expandedBox ?: return
-        compact.visibility = View.VISIBLE
-        compact.alpha = 0f
-        compact.scaleX = 1f
-        waveform?.scaleY = 1f
-        waveform?.translationY = 0f
+        if (compact.visibility != View.VISIBLE) {
+            compact.alpha = 0f
+            compact.scaleX = 0.9f
+            compact.scaleY = 0.9f
+            waveform?.scaleY = 1f
+            waveform?.translationY = 0f
+            compact.visibility = View.VISIBLE
+        }
+        val compactAlpha = compact.alpha
+        val compactX = compact.scaleX
+        val compactY = compact.scaleY
+        val waveScale = waveform?.scaleY ?: 1f
+        val waveY = waveform?.translationY ?: 0f
+        val panelAlpha = expanded.alpha
+        val panelScale = expanded.scaleX
+        val panelY = expanded.translationY
         animateVeil(veilHeightFor(ControlGate.snapshot()), chat = 0f)
         val fromW = params.width
         val fromH = if (params.height < 0) root.height else params.height
         val fromY = params.y
-        val toW = dp(168f)
-        val toH = dp(88f)
+        val toW = compactWidthPx()
+        val toH = dp(COMPACT_HEIGHT_DP)
         val toY = statusBarHeightPx() + dp(2f)
         cancelMorph()
         morphAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 320
-            interpolator = PathInterpolator(0.4f, 0f, 1f, 1f)
+            duration = 380
+            interpolator = panelSpring
             addUpdateListener { anim ->
                 guarded {
-                    val f = anim.animatedValue as Float
-                    params.width = (fromW + (toW - fromW) * f).toInt()
-                    params.height = (fromH + (toH - fromH) * f).toInt()
-                    params.y = (fromY + (toY - fromY) * f).toInt()
-                    expanded.alpha = 1f - f
-                    compact.alpha = f
-                    windowManager.updateViewLayout(root, params)
+                    val spring = anim.animatedFraction
+                    val f = SiriLogic.clamp01(spring)
+                    expanded.alpha = panelAlpha * (1f - f)
+                    expanded.scaleX = SiriLogic.lerp(panelScale, 0.94f, spring)
+                    expanded.scaleY = expanded.scaleX
+                    expanded.translationY = SiriLogic.lerp(panelY, dpF(6f), spring)
+                    compact.alpha = SiriLogic.lerp(compactAlpha, 1f, f)
+                    compact.scaleX = SiriLogic.lerp(compactX, 1f, spring)
+                    compact.scaleY = SiriLogic.lerp(compactY, 1f, spring)
+                    waveform?.scaleY = SiriLogic.lerp(waveScale, 1f, f)
+                    waveform?.translationY = waveY * (1f - f)
+                    updateSoftness()
+                    updatePanelBounds(
+                        root, params, (fromW + (toW - fromW) * f).toInt(),
+                        (fromH + (toH - fromH) * f).toInt(), (fromY + (toY - fromY) * f).toInt(),
+                    )
                 }
             }
             addListener(object : AnimatorListenerAdapter() {
@@ -1285,6 +1457,15 @@ class SiriOverlayManager(private val context: Context) {
             mode = UiMode.REPLY
             morphToExpanded()
         } else {
+            // A reply inside an already open panel has no parent transition of its own.
+            replyText?.let { reply ->
+                reply.animate().cancel()
+                reply.translationY = dpF(7f)
+                reply.scaleX = 0.96f
+                reply.scaleY = 0.96f
+                reply.animate().translationY(0f).scaleX(1f).scaleY(1f)
+                    .setInterpolator(panelSpring).setDuration(440).start()
+            }
             resizeExpanded()
         }
         updateExpandedHeader(ControlGate.snapshot())
