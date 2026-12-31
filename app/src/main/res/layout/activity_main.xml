@@ -1247,6 +1247,30 @@
 
                         </LinearLayout>
 
+
+                        <!-- Status Ball Toggle Row -->
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal"
+                            android:gravity="center_vertical"
+                            android:layout_marginBottom="16dp">
+
+                            <TextView
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:text="@string/status_ball_label"
+                                android:textColor="@color/text_white"
+                                android:textSize="15sp" />
+
+                            <com.google.android.material.switchmaterial.SwitchMaterial
+                                android:id="@+id/toggle_status_ball"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content" />
+
+                        </LinearLayout>
+
                         <!-- Divider -->
                         <View
                             android:layout_width="match_parent"

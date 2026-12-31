@@ -73,6 +73,11 @@ class ActionDispatcher(
         if (origin == Origin.WEBSOCKET_REVERSE && SmsBridgeApi.isBridgeCall(normalized, params)) {
             return apiHandler.handleSmsBridge(normalized, params)
         }
+        // Phone-side pause gate (floating status ball): action RPCs are
+        // rejected on-device while paused/stopped; read-only still passes.
+        com.mobilerun.portal.core.ControlGate.checkAndRecord(normalized)?.let {
+            return ApiResponse.Error(it)
+        }
         return when (val method = normalized) {
             "tap" -> {
                 val x = params.optInt("x", 0)
@@ -562,6 +567,19 @@ class ActionDispatcher(
                     }
                     apiHandler.connectWebRtc(params)
                 }
+            }
+
+            "status" -> {
+                // Custom status-ball text from shark; also returns gate state.
+                val text = params.optString("text", "")
+                val state = params.optString("state", "working")
+                com.mobilerun.portal.core.ControlGate.onCustomStatus(text, state)
+                val snap = com.mobilerun.portal.core.ControlGate.snapshot()
+                ApiResponse.RawObject(
+                    JSONObject()
+                        .put("phase", snap.phase.name.lowercase())
+                        .put("label", snap.label)
+                )
             }
 
             else -> ApiResponse.Error("Unknown method: $method")

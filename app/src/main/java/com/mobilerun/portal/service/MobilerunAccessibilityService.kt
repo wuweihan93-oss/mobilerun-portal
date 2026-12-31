@@ -28,6 +28,7 @@ import com.mobilerun.portal.core.StateRepository
 import com.mobilerun.portal.config.ConfigManager
 import com.mobilerun.portal.input.MobilerunKeyboardIME
 import com.mobilerun.portal.ui.overlay.OverlayManager
+import com.mobilerun.portal.ui.overlay.StatusOverlayManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -211,6 +212,7 @@ class MobilerunAccessibilityService : AccessibilityService(), ConfigManager.Conf
     }
 
     private lateinit var overlayManager: OverlayManager
+    private var statusOverlayManager: StatusOverlayManager? = null
     private val screenBounds = Rect()
     private lateinit var configManager: ConfigManager
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -321,6 +323,7 @@ class MobilerunAccessibilityService : AccessibilityService(), ConfigManager.Conf
 
         Log.d(TAG, "Accessibility service connected and configured")
         connectedState.value = true
+        refreshStatusBall()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -1620,8 +1623,21 @@ class MobilerunAccessibilityService : AccessibilityService(), ConfigManager.Conf
         return super.onUnbind(intent)
     }
 
+    /** Show/hide the floating status ball per pref + overlay permission. */
+    fun refreshStatusBall() {
+        val enabled = getSharedPreferences("portal_prefs", MODE_PRIVATE)
+            .getBoolean("status_ball_enabled", true)
+        if (enabled) {
+            if (statusOverlayManager == null) statusOverlayManager = StatusOverlayManager(this)
+            statusOverlayManager?.show()
+        } else {
+            statusOverlayManager?.hide()
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        statusOverlayManager?.hide()
         endSkydive()
         mainHandler.removeCallbacks(recordAudioRecheck)
         stopPeriodicUpdates()

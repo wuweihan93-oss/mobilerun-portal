@@ -735,4 +735,6 @@
     <string name="notification_sharing_your_screen">Mobilerun Portal is sharing your screen</string>
     <string name="notification_stop_streaming_action">Stop Streaming</string>
     <string name="notification_local_connection_channel">Local Connection</string>
+    <string name="status_ball_label">Status Ball (pause button)</string>
+    <string name="status_ball_perm_needed">Allow “display over other apps” to show the status ball</string>
 </resources>

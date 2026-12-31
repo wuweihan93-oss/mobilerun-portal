@@ -292,6 +292,25 @@ class MainActivity : AppCompatActivity(), ConfigManager.ConfigChangeListener {
             toggleOverlayVisibility(isChecked)
         }
 
+        val statusBallPrefs = getSharedPreferences("portal_prefs", MODE_PRIVATE)
+        binding.toggleStatusBall.isChecked =
+            statusBallPrefs.getBoolean("status_ball_enabled", true)
+        binding.toggleStatusBall.setOnCheckedChangeListener { _, isChecked ->
+            statusBallPrefs.edit().putBoolean("status_ball_enabled", isChecked).apply()
+            if (isChecked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                !Settings.canDrawOverlays(this)
+            ) {
+                Toast.makeText(this, getString(R.string.status_ball_perm_needed), Toast.LENGTH_LONG).show()
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName"),
+                    )
+                )
+            }
+            MobilerunAccessibilityService.getInstance()?.refreshStatusBall()
+        }
+
         binding.btnResetOffset.setOnClickListener {
             val accessibilityService = MobilerunAccessibilityService.getInstance()
             if (accessibilityService != null) {
@@ -358,6 +377,7 @@ class MainActivity : AppCompatActivity(), ConfigManager.ConfigChangeListener {
     override fun onResume() {
         super.onResume()
         isTaskPromptVisible = true
+        MobilerunAccessibilityService.getInstance()?.refreshStatusBall()
         // Update the status indicators when app resumes
         updateStatusIndicators()
         syncUIWithAccessibilityService()
