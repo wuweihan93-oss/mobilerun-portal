@@ -301,12 +301,14 @@ class MainActivity : AppCompatActivity(), ConfigManager.ConfigChangeListener {
                 !Settings.canDrawOverlays(this)
             ) {
                 Toast.makeText(this, getString(R.string.status_ball_perm_needed), Toast.LENGTH_LONG).show()
-                startActivity(
-                    Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:$packageName"),
+                runCatching {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:$packageName"),
+                        )
                     )
-                )
+                }
             }
             MobilerunAccessibilityService.getInstance()?.refreshStatusBall()
         }

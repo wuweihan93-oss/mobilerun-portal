@@ -1623,15 +1623,35 @@ class MobilerunAccessibilityService : AccessibilityService(), ConfigManager.Conf
         return super.onUnbind(intent)
     }
 
-    /** Show/hide the floating status ball per pref + overlay permission. */
+    /**
+     * Show/hide the floating status ball per pref + overlay permission.
+     * Hard rule: the accessibility service must never crash because of the
+     * ball. Every step is guarded and deferred off the connect path; any
+     * failure just leaves the ball hidden.
+     */
     fun refreshStatusBall() {
-        val enabled = getSharedPreferences("portal_prefs", MODE_PRIVATE)
-            .getBoolean("status_ball_enabled", true)
-        if (enabled) {
-            if (statusOverlayManager == null) statusOverlayManager = StatusOverlayManager(this)
-            statusOverlayManager?.show()
-        } else {
-            statusOverlayManager?.hide()
+        mainHandler.post {
+            runCatching {
+                val enabled = getSharedPreferences("portal_prefs", MODE_PRIVATE)
+                    .getBoolean("status_ball_enabled", true)
+                if (enabled) {
+                    if (statusOverlayManager == null) {
+                        statusOverlayManager = StatusOverlayManager(this)
+                    }
+                    val shown = statusOverlayManager?.show() == true
+                    if (!shown) {
+                        // Circuit breaker: a ball that cannot show (no overlay
+                        // permission / WindowManager failure) disables itself
+                        // instead of retrying on every reconnect.
+                        getSharedPreferences("portal_prefs", MODE_PRIVATE).edit()
+                            .putBoolean("status_ball_enabled", false).apply()
+                        Log.w(TAG, "status ball could not show; disabled until re-enabled in app")
+                    }
+                } else {
+                    statusOverlayManager?.hide()
+                }
+                Unit
+            }.onFailure { Log.w(TAG, "status ball refresh failed, continuing without it", it) }
         }
     }
 

@@ -36,14 +36,22 @@ class StatusOverlayManager(private val context: Context) {
     private var params: WindowManager.LayoutParams? = null
 
     private val listener: (ControlGate.Snapshot) -> Unit = { snap ->
-        handler.post { view?.onSnapshot(snap) }
+        handler.post { runCatching { view?.onSnapshot(snap) } }
     }
 
-    fun canShow(): Boolean =
+    fun canShow(): Boolean = runCatching {
         Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+    }.getOrDefault(false)
 
-    fun show() {
-        if (view != null || !canShow()) return
+    /** Returns false when the ball could not be shown (caller may disable it). */
+    fun show(): Boolean {
+        // Never let overlay failures take down the accessibility service.
+        return runCatching { showInternal() }.getOrDefault(false)
+    }
+
+    private fun showInternal(): Boolean {
+        if (view != null) return true
+        if (!canShow()) return false
         val v = BallView(context)
         val p = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -64,15 +72,22 @@ class StatusOverlayManager(private val context: Context) {
             runCatching { wm.updateViewLayout(v, p) }
         }
         v.onSnap = { snapToEdge(v, p) }
+        var ok = false
         runCatching { wm.addView(v, p) }.onSuccess {
             view = v; params = p
             ControlGate.addListener(listener)
-            v.onSnapshot(ControlGate.snapshot())
-            v.startTicker()
+            runCatching { v.onSnapshot(ControlGate.snapshot()) }
+            runCatching { v.startTicker() }
+            ok = true
         }
+        return ok
     }
 
     fun hide() {
+        runCatching { hideInternal() }
+    }
+
+    private fun hideInternal() {
         ControlGate.removeListener(listener)
         view?.stopTicker()
         view?.let { runCatching { wm.removeView(it) } }
@@ -135,6 +150,10 @@ class StatusOverlayManager(private val context: Context) {
 
         private val ticker = object : Runnable {
             override fun run() {
+                runCatching { tick() }
+                handler.postDelayed(this, 50)
+            }
+            private fun tick() {
                 pulsePhase = (pulsePhase + 0.04f) % 1f
                 val now = System.currentTimeMillis()
                 val wasStalled = stalled
@@ -142,7 +161,6 @@ class StatusOverlayManager(private val context: Context) {
                     snap.lastActionAtMs > 0 && now - snap.lastActionAtMs > 5_000
                 if (stalled != wasStalled) invalidate()
                 if (snap.phase == ControlGate.Phase.WORKING || stalled) invalidate()
-                handler.postDelayed(this, 50)
             }
         }
         fun startTicker() = handler.post(ticker)
