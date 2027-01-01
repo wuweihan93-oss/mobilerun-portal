@@ -3,6 +3,7 @@ package com.mobilerun.portal.service
 import android.util.Base64
 import com.mobilerun.portal.api.ApiHandler
 import com.mobilerun.portal.api.ApiResponse
+import com.mobilerun.portal.core.StateRegion
 import com.mobilerun.portal.triggers.TriggerApi
 import com.mobilerun.portal.triggers.TriggerApiResult
 import io.mockk.confirmVerified
@@ -19,6 +20,30 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ActionDispatcherTest {
+    @Test
+    fun stateKeepsLegacyDefaultsAndForwardsRegionWithAllFlags() {
+        val handler = mockk<ApiHandler>()
+        val region = StateRegion(0, 100, 320, 200)
+        every { handler.getStateFull(false, false, false) } returns ApiResponse.Success("old")
+        every { handler.getStateFull(true, true, true, region) } returns ApiResponse.Success("region")
+        val dispatcher = ActionDispatcher(handler)
+        val params = JSONObject().put("filter", true).put("fresh", true).put("compact", true)
+            .put("region", region.toJson())
+        assertEquals(ApiResponse.Success("old"), dispatcher.dispatch("state", JSONObject()))
+        assertEquals(ApiResponse.Success("region"), dispatcher.dispatch("state", params, ActionDispatcher.Origin.WEBSOCKET_REVERSE))
+    }
+
+    @Test
+    fun invalidRegionNeverFallsBackToAWholeScreenRead() {
+        val handler = mockk<ApiHandler>()
+        val dispatcher = ActionDispatcher(handler)
+        for (bad in listOf(JSONObject.NULL, "full", JSONArray(), JSONObject().put("left", 3))) {
+            val response = dispatcher.dispatch("state", JSONObject().put("region", bad))
+            assertEquals(ApiResponse.Error("invalid_region"), response)
+        }
+        confirmVerified(handler)
+    }
+
     @Test
     fun dispatch_timezoneAndLocationGet_routeToApiHandler() {
         val apiHandler = mockk<ApiHandler>()

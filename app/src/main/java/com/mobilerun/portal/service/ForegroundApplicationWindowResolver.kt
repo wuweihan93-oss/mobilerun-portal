@@ -30,6 +30,7 @@ internal object ForegroundApplicationWindowResolver {
 
     fun resolve(
         event: AccessibilityEvent?,
+        onKeyboardVisibility: (Boolean) -> Unit = {},
         windowsProvider: () -> List<AccessibilityWindowInfo>?,
     ): Candidate? {
         if (event == null) return null
@@ -53,6 +54,10 @@ internal object ForegroundApplicationWindowResolver {
 
         try {
             val descriptors = uniqueWindows.mapNotNull(::describeWindow)
+            // Reuse this window snapshot. A missing/broken window is not proof of IME dismissal.
+            if (descriptors.isNotEmpty() && descriptors.size == uniqueWindows.size) {
+                onKeyboardVisibility(descriptors.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD })
+            }
             val selected = when (eventType) {
                 AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ->
                     selectStateChangedWindow(descriptors, eventWindowId!!)

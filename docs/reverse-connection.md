@@ -122,10 +122,10 @@ notifications:
 {
   "method": "events/device",
   "params": {
-    "type": "APP_ENTERED",
+    "type": "WINDOW_STATE_CHANGED",
     "timestamp": 1234567890123,
     "payload": {
-      "package": "com.example.app"
+      "packageName": "com.example.app"
     }
   }
 }
@@ -133,13 +133,60 @@ notifications:
 
 Notes:
 
-- `params` is the same event object used by the local WebSocket event stream: `type`, `timestamp`,
-  and optional `payload`.
+- In this fork the reverse sender limits all device events to `type`, `timestamp` (Unix ms)
+  and an optional `payload.packageName`. Notification and SMS text, activity names, cache
+  sequence numbers and other payload details stay off this stream. The relay assigns its own sequence.
 - Local WebSocket defaults to raw `{ "type": "...", "timestamp": ..., "payload": ... }` frames.
 - Local listeners can opt into this same `events/device` envelope via `?eventFormat=rpc`.
 - `?eventFormat=legacy` is still accepted as an explicit request for the default local format.
 - Delivery is live-only and best-effort. Events are not queued or replayed after reconnect.
 - Event filtering still follows the existing Portal event toggles.
+
+### Screen changes and regional reads
+
+The reverse socket carries `WINDOW_STATE_CHANGED`, `WINDOW_CONTENT_CHANGED` (including
+scroll and text edits), `FOCUS_CHANGED`, `KEYBOARD_SHOWN` and `KEYBOARD_HIDDEN`.
+Keyboard visibility depends on Android exposing the input-method window. These hints
+can arrive before a page finishes loading. A separate `STATE_CHANGED` reports publication
+of a complete whole-screen snapshot.
+
+The phone merges content changes per package for 80 ms from the first change, keeps
+up to eight pending packages and spaces content sends by at least 300 ms. Screen hints
+share a 100 ms minimum interval. Window changes take priority and discard older pending
+focus and content changes. A busy socket drops hints. Three consecutive failed sends
+suspend hints for five seconds. Reconnecting discards pending hints.
+
+Record the relay sequence before the action. Wait with a timeout using
+`/events?since=<sequence>&wait=<seconds>`, filtering by package and relevant type.
+Read the current controls after a hint or timeout. For example, to check the header
+on a screen at least 1080 pixels wide, send
+
+```json
+{
+  "id": 42,
+  "method": "state",
+  "params": {
+    "compact": true,
+    "fresh": true,
+    "region": {"left": 0, "top": 0, "right": 1080, "bottom": 240}
+  }
+}
+```
+
+- Omit `region` for the existing whole-screen behavior. Both compact and full responses
+  echo an accepted `region`. Use integer screen pixels within the current screen.
+  Right and bottom are exclusive. Invalid or empty rectangles return `invalid_region`.
+- Nodes with positive-area overlap retain their original bounds. A disjoint parent
+  prunes its subtree, so unusual layouts with children outside parent bounds may
+  be missed. The focused element is also scoped to the region. A valid empty result
+  has `nodes: []` in compact mode or `a11y_tree: {}` in full mode.
+- Regional reads share the normal traversal and time limits. The phone does not
+  store regional results in the whole-screen cache. Speculative full reads resume
+  on the next whole-screen request. `fresh: true` rejects incomplete captures.
+- Treat missing targets, ambiguous bounds, a changed package, `cacheDirty`, `partial`,
+  `degraded` or a missing region echo as reasons to stop and inspect a fresh whole-screen
+  read. Before sending, check the recipient and exact draft together in a fresh read.
+  Compact node labels may be truncated. Never infer the target or draft from an event.
 
 ## App control
 
@@ -227,7 +274,7 @@ honored exactly.
 ### Device → server
 
 - `events/device`
-  - Params: exact Portal event object `{ type, timestamp, payload? }`
+  - See [Device Events](#device-events) for the metadata fields sent by this fork.
 - `stream/ready` (sent when capture is ready)
   - Params: `sessionId`
 - `webrtc/offer` (device-generated offer)

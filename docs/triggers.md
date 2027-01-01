@@ -150,6 +150,12 @@ The current emitted `EventType` names are:
 - `POWER_CONNECTED`
 - `POWER_DISCONNECTED`
 - `USER_PRESENT`
+- `STATE_CHANGED`
+- `WINDOW_STATE_CHANGED`
+- `WINDOW_CONTENT_CHANGED`
+- `FOCUS_CHANGED`
+- `KEYBOARD_SHOWN`
+- `KEYBOARD_HIDDEN`
 - `NETWORK_CONNECTED`
 - `NETWORK_TYPE_CHANGED`
 - `SMS_RECEIVED`
@@ -161,6 +167,8 @@ The current emitted `EventType` names are:
 Notes:
 
 - `NOTIFICATION` is a legacy compatibility event.
+- The five screen-change hints are reverse-only. They and the cache publication
+  event `STATE_CHANGED` do not run trigger rules.
 - `PING` and `PONG` are protocol events.
 - `UNKNOWN` is internal fallback and should not be treated as a stable business event type.
 - Backend storage should generally key off the specific device events such as `NOTIFICATION_POSTED`, `APP_ENTERED`, `BATTERY_LEVEL_CHANGED`, `SMS_RECEIVED`, and `SMS_SEND_STATE_CHANGED`.
@@ -190,6 +198,9 @@ The current rule `TriggerSource` names are:
 Time-based sources are trigger-rule sources only. They are not emitted device events.
 
 ## Event Payload Keys
+
+These fields describe local events. [Reverse connection](reverse-connection.md#device-events)
+only sends event type, timestamp and package name when available.
 
 - `NOTIFICATION_POSTED`: `package`, `title`, `text`, `id`, `tag`, `is_ongoing`, `post_time`, `key`
 - `NOTIFICATION_REMOVED`: `package`, `id`, `key`, `removed`

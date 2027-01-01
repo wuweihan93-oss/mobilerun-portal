@@ -118,6 +118,7 @@ class PortalWebSocketServer(
                     when (WebSocketDispatchPolicy.bucketForNormalizedMethod(normalizedMethod)) {
                         WebSocketDispatchBucket.SIGNALING -> signalingExecutor
                         WebSocketDispatchBucket.LIGHTWEIGHT -> lightweightExecutor
+                        WebSocketDispatchBucket.STATE, // Local socket retains its command ordering.
                         WebSocketDispatchBucket.COMMAND,
                         WebSocketDispatchBucket.SMS -> commandExecutor
                         WebSocketDispatchBucket.INSTALL -> installExecutor

@@ -36,23 +36,37 @@ class StateRepository(private val service: MobilerunAccessibilityService?) {
         }
     }
 
-    fun getFullTree(filter: Boolean): JSONObject? {
+    fun getFullTree(filter: Boolean): JSONObject? = getFullTree(filter, null)
+
+    internal fun getFullTree(filter: Boolean, budget: StateReadBudget?): JSONObject? {
         val svc = service ?: return null
-        val candidates = AccessibilityRootResolver.resolve(svc)
+        val screen = budget?.region?.let { region ->
+            val bounds = svc.getScreenBounds()
+            if (!region.fits(bounds)) {
+                budget.markPartial(StateRegion.INVALID)
+                return null
+            }
+            bounds
+        }
+        val candidates = AccessibilityRootResolver.resolve(svc, budget)
+        budget?.stage = "tree"
         var consumedCount = 0
         return try {
-            val bounds = if (filter) svc.getScreenBounds() else null
+            if (budget?.treeExpired() == true) return null
+            val bounds = if (filter) screen ?: svc.getScreenBounds() else null
             var primaryTree: JSONObject? = null
 
             for (candidate in candidates) {
+                if (budget?.treeExpired() == true) break
                 // AccessibilityTreeBuilder owns and recycles every root passed to it,
                 // including when building fails. Mark the current candidate consumed
                 // before invoking it so cleanup only recycles untouched roots.
                 consumedCount++
-                val tree = AccessibilityTreeBuilder.buildFullAccessibilityTreeJson(
-                    candidate.root,
-                    bounds,
-                ) ?: continue
+                val tree = if (budget == null) {
+                    AccessibilityTreeBuilder.buildFullAccessibilityTreeJson(candidate.root, bounds)
+                } else {
+                    AccessibilityTreeBuilder.buildStateTree(candidate.root, bounds, budget)
+                } ?: continue
 
                 val primary = primaryTree
                 if (primary == null) {
@@ -62,7 +76,12 @@ class StateRepository(private val service: MobilerunAccessibilityService?) {
                 }
             }
 
-            primaryTree
+            // An empty intersection is different from a missing or unreadable root.
+            if (primaryTree == null && budget?.region != null && candidates.isNotEmpty() && budget.partialReason == null) {
+                JSONObject()
+            } else {
+                primaryTree
+            }
         } finally {
             recycleRoots(candidates.drop(consumedCount).map { it.root })
         }

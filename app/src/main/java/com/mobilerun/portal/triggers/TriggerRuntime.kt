@@ -181,6 +181,11 @@ object TriggerRuntime {
         // Protocol/legacy/status members that never fire triggers.
         EventType.NOTIFICATION,
         EventType.STATE_CHANGED,
+        EventType.WINDOW_STATE_CHANGED,
+        EventType.WINDOW_CONTENT_CHANGED,
+        EventType.FOCUS_CHANGED,
+        EventType.KEYBOARD_SHOWN,
+        EventType.KEYBOARD_HIDDEN,
         EventType.SMS_SEND_STATE_CHANGED,
         EventType.PING,
         EventType.PONG,

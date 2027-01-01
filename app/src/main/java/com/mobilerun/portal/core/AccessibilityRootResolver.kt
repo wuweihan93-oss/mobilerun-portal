@@ -22,10 +22,14 @@ internal object AccessibilityRootResolver {
         val type: Int,
     )
 
-    fun resolve(service: MobilerunAccessibilityService): List<RootCandidate> {
+    fun resolve(
+        service: MobilerunAccessibilityService,
+        budget: StateReadBudget? = null,
+    ): List<RootCandidate> {
+        if (budget != null && !budget.reserve(0)) return emptyList()
         val activeRoot = readActiveRoot(service)
         val activeWindowId = activeRoot?.let(::readWindowId) ?: UNDEFINED_WINDOW_ID
-        val windows = readWindows(service)
+        val windows = if (budget?.treeExpired() == true) null else readWindows(service)
 
         if (windows == null) {
             return activeRoot?.let { listOf(RootCandidate(it, activeWindowId, 0)) }.orEmpty()
@@ -77,6 +81,7 @@ internal object AccessibilityRootResolver {
                     return@forEach
                 }
 
+                if (budget != null && !budget.reserve(0)) return candidates
                 val root = readWindowRoot(descriptor) ?: return@forEach
                 val windowId = descriptor.id.takeIf { it != UNDEFINED_WINDOW_ID }
                     ?: readWindowId(root)

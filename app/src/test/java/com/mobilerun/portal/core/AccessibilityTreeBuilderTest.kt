@@ -4,6 +4,7 @@ import android.graphics.Rect
 import android.os.Bundle
 import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo
+import com.mobilerun.portal.model.PhoneState
 import io.mockk.Runs
 import io.mockk.every
 import io.mockk.just
@@ -15,6 +16,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -153,6 +155,112 @@ class AccessibilityTreeBuilderTest {
         assertEquals(-10.5, rangeJson.getDouble("min"), 0.0)
         assertEquals(42.25, rangeJson.getDouble("max"), 0.0)
         assertEquals(7.5, rangeJson.getDouble("current"), 0.0)
+    }
+
+    @Test
+    fun compactStateReturnsCollectedNodesWithoutFullMetadataOrExtraChildReads() {
+        val root = node("root")
+        val first = node("first")
+        val second = node("second")
+        configureNode(first, text = "first")
+        configureNode(second, text = "second")
+        configureNode(root, children = listOf(first, second))
+        val budget = StateReadBudget(compact = true, maxVisits = 2)
+        assertTrue(budget.reserve(0))
+        val tree = AccessibilityTreeBuilder.buildStateTree(root, null, budget)!!
+        val compact = CompactState.compact(JSONObject().put("a11y_tree", tree), budget)
+        assertEquals(1, compact.getJSONArray("nodes").length())
+        assertEquals("first", compact.getJSONArray("nodes").getJSONObject(0).getString("t"))
+        assertEquals("node_limit", budget.partialReason)
+        verify(exactly = 0) { root.getChild(1) }
+        verify(exactly = 0) { first.labelFor }
+        verify(exactly = 0) { first.extras }
+        verify(exactly = 1) { first.recycle() }
+        verify(exactly = 1) { root.recycle() }
+    }
+
+    @Test
+    fun regionPrunesOutsideBranchBeforeReadingChildrenOrTextAndKeepsCrossingBounds() {
+        for (compact in listOf(true, false)) {
+            val root = node("root")
+            val inside = node("inside")
+            val outside = node("outside")
+            val crossing = node("crossing")
+            configureNode(inside, text = "inside", rect = verticalBounds(20, 40))
+            configureNode(outside, text = "outside", rect = verticalBounds(60, 90), children = listOf(node("hidden")))
+            configureNode(crossing, text = "crossing", rect = verticalBounds(50, 70))
+            configureNode(root, rect = verticalBounds(0, 100), children = listOf(outside, inside, crossing))
+            val budget = StateReadBudget(compact, region = StateRegion(0, 20, 100, 60))
+            assertTrue(budget.reserve(0))
+            val tree = AccessibilityTreeBuilder.buildStateTree(root, null, budget)!!
+            val children = tree.getJSONArray("children")
+            assertEquals(2, children.length())
+            assertEquals("inside", children.getJSONObject(0).getString("text"))
+            assertEquals("crossing", children.getJSONObject(1).getString("text"))
+            assertEquals(70, children.getJSONObject(1).getJSONObject("boundsInScreen").getInt("bottom"))
+            assertNull(budget.partialReason)
+            assertEquals(4, budget.visits)
+            verify(exactly = 0) { outside.childCount }
+            verify(exactly = 0) { outside.getChild(any()) }
+            verify(exactly = 0) { outside.text }
+            verify(exactly = 1) { outside.recycle() }
+        }
+    }
+
+    @Test
+    fun prunedChildStillConsumesVisitAndCannotBypassTheBudget() {
+        val root = node("root")
+        val outside = node("outside")
+        configureNode(root, rect = verticalBounds(0, 100), children = listOf(outside, node("later")))
+        configureNode(outside, rect = verticalBounds(0, 20))
+        val budget = StateReadBudget(true, maxVisits = 2, region = StateRegion(0, 20, 100, 60))
+        assertTrue(budget.reserve(0))
+        val tree = AccessibilityTreeBuilder.buildStateTree(root, null, budget)!!
+        assertEquals(0, tree.getJSONArray("children").length())
+        assertEquals("node_limit", budget.partialReason)
+        assertEquals(2, budget.visits)
+        verify(exactly = 0) { root.getChild(1) }
+    }
+
+    @Test
+    fun regionDoesNotLeakOutOfBoundsFocusedTextThroughPhoneState() {
+        val input = node("input")
+        configureNode(input, text = "private", rect = verticalBounds(60, 100))
+        val phone = PhoneState(input, true, "app", "App", true, "Chat")
+        val header = StateRegion(0, 0, 100, 60).restrictFocus(phone)
+        assertNull(header.focusedElement)
+        assertTrue(header.keyboardVisible)
+        assertTrue(!JsonBuilders.phoneStateToJson(header).toString().contains("private"))
+        verify(exactly = 0) { input.text }
+        val footer = StateRegion(0, 60, 100, 100).restrictFocus(phone)
+        assertEquals(input, footer.focusedElement)
+        assertEquals("private", JsonBuilders.phoneStateToJson(footer).getJSONObject("focusedElement").getString("text"))
+    }
+
+    // Android's mockable JVM jar does not populate fields in the Rect constructor.
+    private fun verticalBounds(start: Int, end: Int) = Rect().apply {
+        left = 0
+        top = start
+        right = 100
+        bottom = end
+    }
+
+    @Test
+    fun slowChildIsRecycledAndStopsBeforeNextBinderCall() {
+        var now = 0L
+        val root = node("root")
+        val slow = node("slow")
+        configureNode(root, text = "root", children = listOf(slow, node("other")))
+        configureNode(slow)
+        every { root.getChild(0) } answers { now += 2_500; slow }
+        val budget = StateReadBudget(compact = true, nowMs = { now })
+        assertTrue(budget.reserve(0))
+        val tree = AccessibilityTreeBuilder.buildStateTree(root, null, budget)!!
+        assertEquals("root", tree.getString("text"))
+        assertEquals("tree_timeout", budget.partialReason)
+        verify(exactly = 0) { root.getChild(1) }
+        verify(exactly = 1) { slow.recycle() }
+        verify(exactly = 1) { root.recycle() }
     }
 
     private fun node(name: String): AccessibilityNodeInfo {

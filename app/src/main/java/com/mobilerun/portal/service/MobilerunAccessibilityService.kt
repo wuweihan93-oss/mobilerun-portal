@@ -43,6 +43,7 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.CompletableFuture
 import com.mobilerun.portal.events.EventHub
 import com.mobilerun.portal.events.PortalWebSocketServer
+import com.mobilerun.portal.events.model.EventType
 import com.mobilerun.portal.keepalive.KeepAliveController
 import com.mobilerun.portal.keepalive.KeepAliveRecoveryActivity
 import com.mobilerun.portal.triggers.TriggerRuntime
@@ -237,6 +238,7 @@ class MobilerunAccessibilityService : AccessibilityService(), ConfigManager.Conf
     private var lastUpdateTime = 0L
     private var currentPackageName: String = ""
     private var currentActivityName: String = ""
+    private var lastKeyboardVisible: Boolean? = null
     private val foregroundApplicationTransitionTracker =
         ForegroundApplicationTransitionTracker(EventHub::emit)
     private val visibleElements = mutableListOf<ElementNode>()
@@ -342,7 +344,13 @@ class MobilerunAccessibilityService : AccessibilityService(), ConfigManager.Conf
             currentPackageName = eventPackage
         }
 
-        val foregroundApplication = ForegroundApplicationWindowResolver.resolve(event) { windows }
+        var keyboardChange: EventType? = null
+        val foregroundApplication = ForegroundApplicationWindowResolver.resolve(event, { visible ->
+            if (lastKeyboardVisible != visible && (lastKeyboardVisible != null || visible)) {
+                keyboardChange = if (visible) EventType.KEYBOARD_SHOWN else EventType.KEYBOARD_HIDDEN
+            }
+            lastKeyboardVisible = visible
+        }) { windows }
         foregroundApplicationTransitionTracker.advance(foregroundApplication?.packageName)
 
         // Capture activity name from TYPE_WINDOW_STATE_CHANGED events
@@ -396,22 +404,18 @@ class MobilerunAccessibilityService : AccessibilityService(), ConfigManager.Conf
             }
         }
 
-        // Trigger update on relevant events
-        when (event?.eventType) {
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
-            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
-            AccessibilityEvent.TYPE_VIEW_SCROLLED,
-            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
-            AccessibilityEvent.TYPE_VIEW_FOCUSED,
-            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
-                // Cache + push fork: invalidate the cached state snapshot and
-                // schedule a debounced background rebuild (only while the
-                // reverse connection is up; see StateCache).
-                com.mobilerun.portal.core.StateCache.markDirty(
-                    currentPackageName,
-                    currentActivityName,
-                )
-            }
+        val change = event?.let { screenEventType(it.eventType) }
+        val appPackage = foregroundApplication?.packageName ?: currentPackageName
+        if (change != null || keyboardChange != null || event?.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+            // Mark dirty before waking a reader. A change is a hint, not a completed capture.
+            com.mobilerun.portal.core.StateCache.markDirty(appPackage, currentActivityName)
+        }
+        val reverse = ReverseConnectionService.getInstance() ?: return
+        if (change != null && !eventPackage.startsWith("com.mobilerun.portal")) {
+            reverse.offerScreenEvent(change, eventPackage.ifEmpty { appPackage })
+        }
+        keyboardChange?.let {
+            reverse.offerScreenEvent(it, appPackage)
         }
     }
 

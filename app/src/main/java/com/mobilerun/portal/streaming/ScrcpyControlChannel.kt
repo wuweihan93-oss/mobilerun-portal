@@ -17,6 +17,7 @@ import com.mobilerun.portal.service.GestureController
 import org.webrtc.DataChannel
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.roundToInt
 
 class ScrcpyControlChannel : DataChannel.Observer {
     companion object {
@@ -403,7 +404,11 @@ class ScrcpyControlChannel : DataChannel.Observer {
             val stroke = GestureDescription.StrokeDescription(path, 0, durationMs)
             val gesture = GestureDescription.Builder().addStroke(stroke).build()
 
-            service.dispatchGesture(gesture, null, null)
+            val endpoints = listOf(points.first(), points.last())
+                .map { (x, y) -> x.roundToInt() to y.roundToInt() }.distinct()
+            scrollHandler.post {
+                GestureController.dispatch(service, gesture, endpoints)
+            }
         } catch (_: Exception) {}
     }
 }

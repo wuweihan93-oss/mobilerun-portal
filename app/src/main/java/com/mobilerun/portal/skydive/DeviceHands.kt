@@ -10,8 +10,10 @@ import android.os.Looper
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import androidx.annotation.RequiresApi
+import com.mobilerun.portal.service.GestureController
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /**
  * [Device] on a real phone: gestures through the accessibility service, text through [Typist],
@@ -72,27 +74,21 @@ internal class DeviceHands(
         val at = turn.get()
         main.post {
             overlay.clearWay(path[0], path[1], path[path.size - 2], path[path.size - 1]) { open ->
-                // A lift still goes through after Stop: it only releases a touch that is already down.
-                if (!open && !lifting) return@clearWay reply(Outcome.REFUSED)
-                if (!lifting && (turn.get() != at || !canControl())) {
+                val finish = { completed: Boolean ->
                     overlay.gestureDone()
-                    return@clearWay reply(Outcome.REFUSED)
+                    reply(if (completed) Outcome.DONE else Outcome.REFUSED)
                 }
-                val ok = service.dispatchGesture(gesture, object : AccessibilityService.GestureResultCallback() {
-                    override fun onCompleted(g: GestureDescription) {
-                        overlay.gestureDone()
-                        reply(Outcome.DONE)
-                    }
-
-                    override fun onCancelled(g: GestureDescription) {
-                        overlay.gestureDone()
-                        reply(Outcome.REFUSED)
-                    }
-                }, main)
-                if (!ok) {
-                    overlay.gestureDone()
-                    reply(Outcome.REFUSED)
+                if (lifting) {
+                    GestureController.releaseContinuedStroke(service, gesture, finish)
+                    return@clearWay
                 }
+                if (!open) return@clearWay reply(Outcome.REFUSED)
+                GestureController.dispatch(
+                    service, gesture,
+                    path.indices.step(2).map { path[it].roundToInt() to path[it + 1].roundToInt() },
+                    ready = { mayAct(at) },
+                    onResult = finish,
+                )
             }
         }
     }
@@ -185,7 +181,7 @@ internal class DeviceHands(
         }
     }
 
-    /** Checked on the main thread right before typing: same turn, overlay up, and a screen we may act on. */
+    /** Checked on the main thread before acting: same turn, overlay up, and a screen we may act on. */
     private fun mayAct(at: Int) = !overlay.closed && turn.get() == at && canControl()
 
     override fun type(text: String, done: (Outcome) -> Unit) {

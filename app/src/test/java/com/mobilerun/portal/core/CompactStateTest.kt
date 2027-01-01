@@ -1,5 +1,6 @@
 package com.mobilerun.portal.core
 
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -98,5 +99,19 @@ class CompactStateTest {
     fun emptyTreeYieldsEmptyNodes() {
         val out = CompactState.compact(JSONObject("{}"))
         assertEquals(0, out.getJSONArray("nodes").length())
+    }
+
+    @Test
+    fun boundedProjectionMarksOverflowAndDoesNotSplitEmoji() {
+        val prefix = "a".repeat(79)
+        val children = JSONArray()
+        repeat(257) { children.put(JSONObject().put("text", prefix + "😀")) }
+        val budget = StateReadBudget(compact = true)
+        val full = fullState().put("a11y_tree", children)
+        val out = CompactState.compact(full, budget)
+        assertEquals(256, out.getJSONArray("nodes").length())
+        assertEquals(prefix, out.getJSONArray("nodes").getJSONObject(0).getString("t"))
+        assertEquals("compact_limit", budget.partialReason)
+        assertEquals("你好", out.getJSONObject("phone_state").getJSONObject("focusedElement").getString("text"))
     }
 }

@@ -28,6 +28,7 @@ import com.mobilerun.portal.auth.DeviceCodeAuthClient
 import com.mobilerun.portal.config.ConfigManager
 import com.mobilerun.portal.core.StateRepository
 import com.mobilerun.portal.events.EventHub
+import com.mobilerun.portal.events.model.EventType
 import com.mobilerun.portal.input.MobilerunKeyboardIME
 import com.mobilerun.portal.sms.SmsBridgeReporter
 import com.mobilerun.portal.sms.SmsSubscriptionResolver
@@ -44,11 +45,13 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal fun shouldRedactReverseRequestPayload(normalizedMethod: String): Boolean =
-    normalizedMethod == "status" || normalizedMethod == "clipboard/set" || normalizedMethod == "app/deep-link" ||
+    normalizedMethod == "state" || normalizedMethod == "status" ||
+        normalizedMethod == "clipboard/set" || normalizedMethod == "app/deep-link" ||
         normalizedMethod == "app/deep-link/resolve" || normalizedMethod.startsWith("sms/")
 
 internal fun shouldRedactReverseResponsePayload(normalizedMethod: String): Boolean =
-    normalizedMethod == "status" || normalizedMethod == "clipboard/get" || normalizedMethod == "location/get" || normalizedMethod == "app/deep-link" ||
+    normalizedMethod == "state" || normalizedMethod == "status" ||
+        normalizedMethod == "clipboard/get" || normalizedMethod == "location/get" || normalizedMethod == "app/deep-link" ||
         normalizedMethod == "app/deep-link/resolve" || normalizedMethod.startsWith("sms/")
 
 internal enum class ReverseMediaRelease {
@@ -134,7 +137,7 @@ class ReverseConnectionService : Service() {
     private val actionDispatcherCache =
         ServiceInstanceCache<MobilerunAccessibilityService, ActionDispatcher>()
     private var headlessActionDispatcher: ActionDispatcher? = null
-    private lateinit var reverseDeviceEventRelay: ReverseDeviceEventRelay
+    private val reverseDeviceEventRelay = ReverseDeviceEventRelay(::currentReverseEventSender)
 
     private var webSocketClient: WebSocketClient? = null
     private var isServiceRunning = AtomicBoolean(false)
@@ -147,6 +150,7 @@ class ReverseConnectionService : Service() {
     private val smsExecutor = Executors.newSingleThreadExecutor()
     private val locationExecutor = Executors.newSingleThreadExecutor()
     private val rpcTimeoutExecutor = Executors.newSingleThreadScheduledExecutor()
+    private val stateDispatcher = ReverseStateDispatcher(rpcTimeoutExecutor) { Log.d("StateRead", it) }
 
     @Volatile
     private var rpcSocket: ReverseRpcSocket? = null
@@ -204,7 +208,6 @@ class ReverseConnectionService : Service() {
             markExplicitlyDisconnected = configManager::markReverseJoinExplicitlyDisconnected,
         )
         EventHub.init(configManager)
-        reverseDeviceEventRelay = ReverseDeviceEventRelay(::currentReverseEventSender)
         reverseDeviceEventRelay.start()
         createNotificationChannel()
         Log.d(TAG, "Service Created")
@@ -320,6 +323,7 @@ class ReverseConnectionService : Service() {
         } catch (_: Exception) {
         }
         try {
+            stateDispatcher.close()
             rpcTimeoutExecutor.shutdownNow()
         } catch (_: Exception) {
         }
@@ -343,6 +347,10 @@ class ReverseConnectionService : Service() {
             return true
         }
         return false
+    }
+
+    internal fun offerScreenEvent(type: EventType, packageName: String) {
+        reverseDeviceEventRelay.offerScreenEvent(type, packageName)
     }
 
     private fun currentReverseEventSender(): ((String) -> Boolean)? {
@@ -436,7 +444,17 @@ class ReverseConnectionService : Service() {
                         TAG,
                         "onOpen: Connected to Host: $hostUrl, status=${handshakedata?.httpStatus}, message=${handshakedata?.httpStatusMessage}"
                     )
-                    rpcSocket = ReverseRpcSocket(this, connectionGeneration)
+                    val socket = ReverseRpcSocket(this, connectionGeneration)
+                    rpcSocket = socket
+                    try {
+                        reverseDeviceEventRelay.openScreenSession(configManager::isEventEnabled) { frame ->
+                            // Drop hints under backpressure. Never enqueue them behind outstanding RPC data.
+                            rpcSocket === socket && webSocketGeneration.isCurrent(connectionGeneration) &&
+                                !socket.client.hasBufferedData() && socket.send(frame)
+                        }
+                    } catch (_: Exception) {
+                        Log.w(TAG, "Screen event delivery unavailable for this connection")
+                    }
                     SmsBridgeReporter.onSocketOpen()
                     retryController.onConnected()
                     reconnectBackoff.onConnected(SystemClock.elapsedRealtime())
@@ -664,6 +682,7 @@ class ReverseConnectionService : Service() {
 
     private fun releaseRpcSocket(closedGeneration: Long) {
         rpcSocket = null
+        reverseDeviceEventRelay.closeScreenSession()
         rpcCalls.failAll(closedGeneration)
         SmsBridgeReporter.onSocketClosed()
     }
@@ -1003,6 +1022,19 @@ class ReverseConnectionService : Service() {
                 when (bucket) {
                     WebSocketDispatchBucket.SIGNALING -> signalingExecutor
                     WebSocketDispatchBucket.LIGHTWEIGHT -> lightweightExecutor
+                    WebSocketDispatchBucket.STATE -> {
+                        stateDispatcher.submit(
+                            id = requestId,
+                            current = { isCurrentSocket(client) },
+                            read = {
+                                dispatcher.dispatch(
+                                    method, params, ActionDispatcher.Origin.WEBSOCKET_REVERSE, requestId,
+                                )
+                            },
+                            send = { client.send(it) },
+                        )
+                        return
+                    }
                     WebSocketDispatchBucket.COMMAND -> commandExecutor
                     WebSocketDispatchBucket.INSTALL -> installExecutor
                     WebSocketDispatchBucket.SMS -> smsExecutor

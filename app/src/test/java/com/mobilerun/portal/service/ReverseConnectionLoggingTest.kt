@@ -7,6 +7,7 @@ import org.junit.Test
 class ReverseConnectionLoggingTest {
     @Test
     fun requestRedaction_coversSensitiveWriteAndSmsPayloads() {
+        assertTrue(shouldRedactReverseRequestPayload("state"))
         assertTrue(shouldRedactReverseRequestPayload("clipboard/set"))
         assertTrue(shouldRedactReverseRequestPayload("app/deep-link"))
         assertTrue(shouldRedactReverseRequestPayload("app/deep-link/resolve"))
@@ -18,6 +19,7 @@ class ReverseConnectionLoggingTest {
 
     @Test
     fun responseRedaction_coversSensitiveReadDeepLinkAndSmsPayloads() {
+        assertTrue(shouldRedactReverseResponsePayload("state"))
         assertTrue(shouldRedactReverseResponsePayload("clipboard/get"))
         assertTrue(shouldRedactReverseResponsePayload("location/get"))
         assertTrue(shouldRedactReverseResponsePayload("app/deep-link"))

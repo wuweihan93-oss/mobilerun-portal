@@ -24,6 +24,36 @@ import org.junit.Test
 
 class StateRepositoryHeadlessTest {
     @Test
+    fun offScreenRegionFailsBeforeAccessingRootsEvenWithFilterOff() {
+        val service = mockk<MobilerunAccessibilityService>()
+        every { service.getScreenBounds() } returns Rect().apply { right = 100; bottom = 100 }
+        val budget = StateReadBudget(true, region = StateRegion(0, 0, 101, 100))
+        assertNull(StateRepository(service).getFullTree(false, budget))
+        assertEquals(StateRegion.INVALID, budget.partialReason)
+        verify(exactly = 0) { service.rootInActiveWindow }
+    }
+
+    @Test
+    fun regionOutsideAnExistingWindowIsEmptyButMissingRootStillFails() {
+        val service = mockk<MobilerunAccessibilityService>()
+        val root = root(1)
+        every { service.getScreenBounds() } returns Rect().apply { right = 100; bottom = 100 }
+        every { service.windows } returns emptyList()
+        every { service.rootInActiveWindow } returns root
+        every { root.getBoundsInScreen(any()) } answers {
+            firstArg<Rect>().apply { right = 100; bottom = 20 }
+            Unit
+        }
+        val repo = StateRepository(service)
+        val region = StateRegion(0, 20, 100, 100)
+        val empty = repo.getFullTree(false, StateReadBudget(true, region = region))
+        assertEquals(0, empty!!.length())
+        verify(exactly = 1) { root.recycle() }
+        every { service.rootInActiveWindow } returns null
+        assertNull(repo.getFullTree(false, StateReadBudget(true, region = region)))
+    }
+
+    @Test
     fun nullServiceKeepsHeadlessBehavior() {
         val repository = StateRepository(service = null)
         val phoneState = repository.getPhoneState()

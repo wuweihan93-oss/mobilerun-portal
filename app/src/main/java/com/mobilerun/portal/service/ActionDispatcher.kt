@@ -2,6 +2,7 @@ package com.mobilerun.portal.service
 
 import com.mobilerun.portal.api.ApiHandler
 import com.mobilerun.portal.api.ApiResponse
+import com.mobilerun.portal.core.StateRegion
 import com.mobilerun.portal.sms.SmsBridgeApi
 import com.mobilerun.portal.triggers.TriggerApi
 import com.mobilerun.portal.triggers.TriggerApiResult
@@ -72,8 +73,19 @@ class ActionDispatcher(
         val normalized = action.removePrefix("/action/").removePrefix("action.").removePrefix("/")
         // Phone-side pause gate (floating status ball): action RPCs are
         // rejected on-device while paused/stopped; read-only still passes.
-        com.mobilerun.portal.core.ControlGate.checkAndRecord(normalized)?.let {
-            return ApiResponse.Error(it)
+        com.mobilerun.portal.core.ControlGate.checkAndRecord(normalized)?.let { rejection ->
+            // Rejected here, before GestureController can assign a gesture id.
+            if (normalized == "tap" || normalized == "swipe") {
+                runCatching {
+                    val x = params.optInt(if (normalized == "tap") "x" else "startX")
+                    val y = params.optInt(if (normalized == "tap") "y" else "startY")
+                    android.util.Log.w(
+                        "GestureController",
+                        "method=$normalized start=($x, $y) sent=false gate=${rejection.substringBefore(':')}",
+                    )
+                }
+            }
+            return ApiResponse.Error(rejection)
         }
         if (origin == Origin.WEBSOCKET_REVERSE && SmsBridgeApi.isBridgeCall(normalized, params)) {
             return apiHandler.handleSmsBridge(normalized, params)
@@ -229,7 +241,13 @@ class ActionDispatcher(
                 val filter = params.optBoolean("filter", false)
                 val fresh = params.optBoolean("fresh", false)
                 val compact = params.optBoolean("compact", false)
-                apiHandler.getStateFull(filter, fresh, compact)
+                if (!params.has("region")) {
+                    apiHandler.getStateFull(filter, fresh, compact)
+                } else {
+                    val region = StateRegion.parse(params.opt("region"))
+                        ?: return ApiResponse.Error(StateRegion.INVALID)
+                    apiHandler.getStateFull(filter, fresh, compact, region)
+                }
             }
 
             "version" -> {

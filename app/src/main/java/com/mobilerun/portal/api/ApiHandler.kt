@@ -23,7 +23,11 @@ import android.net.Uri
 import android.provider.Settings
 import com.mobilerun.portal.input.MobilerunKeyboardIME
 import com.mobilerun.portal.input.TextInputResult
+import com.mobilerun.portal.core.CompactState
 import com.mobilerun.portal.core.JsonBuilders
+import com.mobilerun.portal.core.StateCache
+import com.mobilerun.portal.core.StateReadBudget
+import com.mobilerun.portal.core.StateRegion
 import com.mobilerun.portal.core.StateRepository
 import com.mobilerun.portal.config.ConfigManager
 import com.mobilerun.portal.location.AndroidLocationSource
@@ -123,7 +127,7 @@ class ApiHandler(
         // background before the first explicit state RPC arrives.
         // runCatching: unit tests construct ApiHandler with mocked repos.
         if (runCatching { stateRepo.hasAccessibilityService }.getOrDefault(false)) {
-            com.mobilerun.portal.core.StateCache.builder = { f -> buildStateFullCombined(f) }
+            StateCache.builder = ::buildStateFullCombined
         }
     }
 
@@ -243,7 +247,7 @@ class ApiHandler(
         }
     }
 
-    // The five accessibility reads below run through a11yReads.wrap so a wedged
+    // The four accessibility reads below run through a11yReads.wrap so a wedged
     // a11y binder times out (returning the last good snapshot, degraded) instead
     // of hanging the HTTP worker. Filter is part of the cache key so filtered and
     // unfiltered full-tree snapshots never cross-contaminate.
@@ -301,45 +305,36 @@ class ApiHandler(
         return ApiResponse.Success(combined.toString())
     }
 
-    fun getStateFull(filter: Boolean, fresh: Boolean = false, compact: Boolean = false): ApiResponse {
-        // Cache + push fork: serve the background-rebuilt snapshot when it
-        // meets the freshness contract in StateCache; fresh=true always
-        // builds live (safety-critical verification). Falls through to the
-        // original gated live read when no snapshot can be produced.
+    fun getStateFull(filter: Boolean, fresh: Boolean = false, compact: Boolean = false): ApiResponse =
+        getStateFull(filter, fresh, compact, region = null)
+
+    internal fun getStateFull(filter: Boolean, fresh: Boolean, compact: Boolean, region: StateRegion?): ApiResponse {
         requireAccessibilityService()?.let { return it }
-        if (stateRepo.hasAccessibilityService) {
-            com.mobilerun.portal.core.StateCache.builder = { f -> buildStateFullCombined(f) }
+        StateCache.builder = ::buildStateFullCombined
+        // No second live read: the timed-out Binder call may still own the worker.
+        return when (val read = StateCache.serve(filter, fresh, compact, region)) {
+            is StateCache.Snapshot -> ApiResponse.RawObject(read.asJson())
+            is StateCache.Failure -> ApiResponse.Error(read.reason)
         }
-        com.mobilerun.portal.core.StateCache.serve(filter, fresh)?.let {
-            return ApiResponse.RawObject(
-                if (compact) com.mobilerun.portal.core.CompactState.compact(it) else it,
-            )
-        }
-        if (fresh) return ApiResponse.Error("fresh state read failed")
-        val live = a11yReads.wrap("state_full:filter=$filter", A11Y_READ_TIMEOUT_MS) {
-            getStateFullUncached(filter)
-        }
-        if (compact && live is ApiResponse.RawObject) {
-            return ApiResponse.RawObject(com.mobilerun.portal.core.CompactState.compact(live.json))
-        }
-        return live
     }
 
-    private fun buildStateFullCombined(filter: Boolean): JSONObject? {
+    private fun buildStateFullCombined(filter: Boolean, budget: StateReadBudget): JSONObject? {
         if (!stateRepo.hasAccessibilityService) return null
-        val tree = stateRepo.getFullTree(filter) ?: return null
-        return JSONObject().apply {
+        val tree = stateRepo.getFullTree(filter, budget) ?: return null
+        if (budget.elapsedMs >= StateReadBudget.BUILD_MS) return null
+        budget.stage = "phone"
+        val phone = stateRepo.getPhoneState()
+        val combined = JSONObject().apply {
             put("a11y_tree", tree)
-            put("phone_state", JsonBuilders.phoneStateToJson(stateRepo.getPhoneState()))
-            put("device_context", stateRepo.getDeviceContext())
+            put("phone_state", JsonBuilders.phoneStateToJson(budget.region?.restrictFocus(phone) ?: phone))
         }
-    }
-
-    private fun getStateFullUncached(filter: Boolean): ApiResponse {
-        requireAccessibilityService()?.let { return it }
-        val combined = buildStateFullCombined(filter)
-            ?: return ApiResponse.Error("No active window or root filtered out")
-        return ApiResponse.RawObject(combined)
+        if (budget.elapsedMs >= StateReadBudget.BUILD_MS) return null
+        if (budget.compact) {
+            budget.stage = "compact"
+            return CompactState.compact(combined, budget)
+        }
+        budget.stage = "context"
+        return combined.put("device_context", stateRepo.getDeviceContext())
     }
 
     fun getVersion() = ApiResponse.Success(appVersionProvider())

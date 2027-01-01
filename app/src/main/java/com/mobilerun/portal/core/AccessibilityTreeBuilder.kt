@@ -19,7 +19,7 @@ object AccessibilityTreeBuilder {
     /**
      * Builds a comprehensive JSON object from an AccessibilityNodeInfo node,
      * extracting all available properties and recursively processing children.
-     * Optionally filters out nodes that are less than 10% visible on screen.
+     * Optionally filters out nodes that are less than 1% visible on screen.
      *
      * @param node The AccessibilityNodeInfo to convert to JSON
      * @param screenBounds The visible screen bounds for filtering (null to disable filtering)
@@ -29,30 +29,41 @@ object AccessibilityTreeBuilder {
         node: AccessibilityNodeInfo,
         screenBounds: Rect? = null
     ): JSONObject? {
-        return buildFullAccessibilityTreeJson(node, screenBounds, 0, mutableSetOf())
+        return buildFullAccessibilityTreeJson(node, screenBounds, 0, mutableSetOf(), null)
     }
+
+    internal fun buildStateTree(
+        node: AccessibilityNodeInfo,
+        screenBounds: Rect?,
+        budget: StateReadBudget,
+    ): JSONObject? = buildFullAccessibilityTreeJson(node, screenBounds, 0, mutableSetOf(), budget)
 
     private fun buildFullAccessibilityTreeJson(
         node: AccessibilityNodeInfo,
         screenBounds: Rect?,
         depth: Int,
-        activeNodePath: MutableSet<AccessibilityNodeInfo>
+        activeNodePath: MutableSet<AccessibilityNodeInfo>,
+        budget: StateReadBudget?,
     ): JSONObject? {
+        if (budget != null && !budget.enterNode()) {
+            node.recycle()
+            return null
+        }
         val rect = Rect()
         try {
             node.getBoundsInScreen(rect)
         } catch (e: RuntimeException) {
-            Log.e(TAG, "Unable to read accessibility node bounds: ${e.message}", e)
+            budget?.markPartial("node_error")
+            Log.w(TAG, "Unable to read accessibility node bounds")
             node.recycle()
             return null
         }
 
-        val nodeKey = AccessibilityTraversalGuard.createTraversalKey(node, rect)
         if (AccessibilityTraversalGuard.isTooDeep(depth)) {
             Log.w(
                 TAG,
                 "Skipping accessibility subtree deeper than " +
-                    "${AccessibilityTraversalGuard.MAX_ACCESSIBILITY_TREE_DEPTH} levels: $nodeKey",
+                    "${AccessibilityTraversalGuard.MAX_ACCESSIBILITY_TREE_DEPTH} levels",
             )
             node.recycle()
             return null
@@ -60,7 +71,7 @@ object AccessibilityTreeBuilder {
         if (!AccessibilityTraversalGuard.enterActivePath(node, activeNodePath)) {
             Log.w(
                 TAG,
-                "Skipping cyclic accessibility node while building full tree: $nodeKey",
+                "Skipping cyclic accessibility node while building full tree",
             )
             if (!AccessibilityTraversalGuard.isActiveNodeReference(node, activeNodePath)) {
                 node.recycle()
@@ -69,6 +80,11 @@ object AccessibilityTreeBuilder {
         }
 
         try {
+            // The root/getChild visit is already charged. Prune BEFORE childCount,
+            // getChild and text reads, independently of the optional screen filter.
+            val region = budget?.region
+            if (region != null && !region.intersects(rect)) return null
+
             // Check this node's validity (only if filtering is enabled)
             val nodePassesFilter = if (screenBounds != null) {
                 val visiblePercentage = getVisiblePercentage(rect, screenBounds)
@@ -82,28 +98,27 @@ object AccessibilityTreeBuilder {
             val childCount = try {
                 node.childCount
             } catch (e: RuntimeException) {
-                Log.e(TAG, "Unable to read child count for accessibility node $nodeKey: ${e.message}", e)
+                budget?.markPartial("node_error")
+                Log.w(TAG, "Unable to read accessibility child count")
                 0
             }
             for (i in 0 until childCount) {
+                if (budget != null && !budget.reserve(depth + 1)) break
                 val child = try {
                     node.getChild(i)
                 } catch (e: RuntimeException) {
-                    Log.e(
-                        TAG,
-                        "Unable to read child accessibility node index=$i parent=$nodeKey: ${e.message}",
-                        e,
-                    )
+                    budget?.markPartial("node_error")
+                    Log.w(TAG, "Unable to read accessibility child")
                     null
                 } ?: continue
 
                 if (child === node) {
-                    Log.w(TAG, "Skipping child accessibility node that references its parent: $nodeKey")
+                    Log.w(TAG, "Skipping child accessibility node that references its parent")
                     continue
                 }
 
                 if (AccessibilityTraversalGuard.isActiveNodeReference(child, activeNodePath)) {
-                    Log.w(TAG, "Skipping child accessibility node that references an active ancestor: $nodeKey")
+                    Log.w(TAG, "Skipping child accessibility node that references an active ancestor")
                     continue
                 }
 
@@ -112,6 +127,7 @@ object AccessibilityTreeBuilder {
                     screenBounds,
                     depth + 1,
                     activeNodePath,
+                    budget,
                 )
                 if (childJson != null) {
                     childrenArray.put(childJson)
@@ -123,16 +139,30 @@ object AccessibilityTreeBuilder {
                 return null
             }
 
-            // Build JSON with full properties
-            return JSONObject().apply {
-            // Basic identification
-            put("resourceId", node.viewIdResourceName ?: "")
+            // Keep parent preservation and traversal order identical for compact reads,
+            // but never fetch extras, actions or linked nodes just to throw them away.
+            val result = JSONObject().apply {
+                put("resourceId", node.viewIdResourceName ?: "")
+                put("text", node.text?.toString() ?: "")
+                put("contentDescription", node.contentDescription?.toString() ?: "")
+                put("boundsInScreen", JSONObject().apply {
+                    put("left", rect.left)
+                    put("top", rect.top)
+                    put("right", rect.right)
+                    put("bottom", rect.bottom)
+                })
+                put("isClickable", node.isClickable)
+                put("isEditable", node.isEditable)
+                put("isFocused", node.isFocused)
+                put("children", childrenArray)
+            }
+            if (budget?.compact == true) return result
+
+            return result.apply {
             put("className", node.className?.toString() ?: "")
             put("packageName", node.packageName?.toString() ?: "")
 
             // Text content
-            put("text", node.text?.toString() ?: "")
-            put("contentDescription", node.contentDescription?.toString() ?: "")
             put("hint", node.hintText?.toString() ?: "")
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
                 put("stateDescription", node.stateDescription?.toString() ?: "")
@@ -142,14 +172,6 @@ object AccessibilityTreeBuilder {
                 put("paneTitle", node.paneTitle?.toString() ?: "")
             }
             put("error", node.error?.toString() ?: "")
-
-            // Bounds (reuse rect we already computed)
-            put("boundsInScreen", JSONObject().apply {
-                put("left", rect.left)
-                put("top", rect.top)
-                put("right", rect.right)
-                put("bottom", rect.bottom)
-            })
 
             val boundsInParent = Rect()
             node.getBoundsInParent(boundsInParent)
@@ -161,13 +183,11 @@ object AccessibilityTreeBuilder {
             })
 
             // Boolean states - Clickability
-            put("isClickable", node.isClickable)
             put("isLongClickable", node.isLongClickable)
             put("isContextClickable", node.isContextClickable)
 
             // Boolean states - Focus
             put("isFocusable", node.isFocusable)
-            put("isFocused", node.isFocused)
             put("isAccessibilityFocused", node.isAccessibilityFocused)
 
             // Boolean states - Selection
@@ -182,7 +202,6 @@ object AccessibilityTreeBuilder {
             put("isVisibleToUser", node.isVisibleToUser)
 
             // Boolean states - Editable/Input
-            put("isEditable", node.isEditable)
             put("isPassword", node.isPassword)
             put("isShowingHintText", node.isShowingHintText)
 
@@ -232,7 +251,7 @@ object AccessibilityTreeBuilder {
             put("movementGranularities", node.movementGranularities)
 
             // Child and action counts
-            put("childCount", node.childCount)
+            put("childCount", childCount)
             put("actionCount", node.actionList?.size ?: 0)
 
             // Range info (for progress bars, sliders, etc.)
@@ -327,16 +346,20 @@ object AccessibilityTreeBuilder {
             }
             put("actionList", actionsArray)
 
-            // Labeling information
+            // These links may each involve a new Binder call.
+            if (budget?.treeExpired() == true) return result
             node.labelFor?.let {
                 put("hasLabelFor", true)
             }
+            if (budget?.treeExpired() == true) return result
             node.labeledBy?.let {
                 put("hasLabeledBy", true)
             }
+            if (budget?.treeExpired() == true) return result
             node.traversalBefore?.let {
                 put("hasTraversalBefore", true)
             }
+            if (budget?.treeExpired() == true) return result
             node.traversalAfter?.let {
                 put("hasTraversalAfter", true)
             }
@@ -354,12 +377,10 @@ object AccessibilityTreeBuilder {
                     put("containerTitle", it.toString())
                 }
             }
-
-            // Use children array built earlier
-            put("children", childrenArray)
             }
         } catch (e: RuntimeException) {
-            Log.e(TAG, "Unable to build full accessibility tree node $nodeKey: ${e.message}", e)
+            budget?.markPartial("node_error")
+            Log.w(TAG, "Unable to build accessibility node")
             return null
         } finally {
             AccessibilityTraversalGuard.leaveActivePath(node, activeNodePath)

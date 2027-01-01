@@ -6,6 +6,7 @@ import android.animation.TimeInterpolator
 import android.animation.ValueAnimator
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
@@ -13,6 +14,7 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -29,7 +31,10 @@ import android.view.Choreographer
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.LinearInterpolator
@@ -40,6 +45,9 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.mobilerun.portal.R
+import com.mobilerun.portal.core.SiriLogic.COMPACT_HEIGHT_DP
+import com.mobilerun.portal.core.SiriLogic.COMPACT_WIDTH_DP
+import com.mobilerun.portal.core.SiriLogic.STATUS_GAP_DP
 import com.mobilerun.portal.core.SiriLogic.WAVE_HEIGHT_DP
 import com.mobilerun.portal.core.SiriLogic.WAVE_WIDTH_DP
 import com.mobilerun.portal.service.ReverseConnectionService
@@ -48,29 +56,34 @@ import java.util.UUID
 import kotlin.math.max
 import kotlin.math.min
 
-private const val COMPACT_WIDTH_DP = WAVE_WIDTH_DP + 16f
-private const val COMPACT_HEIGHT_DP = WAVE_HEIGHT_DP + 28f
-
 /** Three continuous, tapered paths. All geometry below is in dp relative to the centre. */
-class WaveformView(context: Context, private val fail: (Throwable) -> Unit) : View(context) {
+class WaveformView(
+    context: Context,
+    private val fail: (Throwable) -> Unit,
+    private val onExitAlpha: (Float) -> Unit,
+) : View(context) {
     private companion object {
         const val SEGMENTS = 80
-        const val RADIUS = SiriLogic.MARBLE_RADIUS_DP
+        const val MESH_COLUMNS = 48
+        const val MESH_ROWS = 8
+        const val TEXTURE_SIZE = 256
     }
 
     private val motion = SiriLogic.RibbonMotion()
     private val hidden: Boolean
         get() = isAttachedToWindow && (!isShown || windowVisibility != VISIBLE)
 
-    var mode: SiriWaveMode
-        get() = motion.mode
-        set(value) {
-            if (motion.mode == value) return
-            motion.mode = value
-            if (hidden) motion.settle()
-            startLoop()
-            invalidate()
-        }
+    val mode: SiriWaveMode get() = motion.mode
+
+    fun retarget(value: SiriWaveMode, newCompletion: Boolean) {
+        if (mode == value && !newCompletion) return
+        // Never charge the time spent holding a check to the first frame of a new task.
+        if (looping && (newCompletion || motion.holdRemainingMs > 0f || motion.restingBall)) stopLoop()
+        if (newCompletion) motion.beginCompletion() else motion.mode = value
+        if (hidden) motion.settle()
+        startLoop()
+        invalidate()
+    }
 
     private var looping = false
     private var lastFrameNs = 0L
@@ -78,17 +91,32 @@ class WaveformView(context: Context, private val fail: (Throwable) -> Unit) : Vi
         override fun doFrame(frameTimeNanos: Long) {
             runCatching {
                 if (!looping) return
-                val dt = if (lastFrameNs == 0L) 0f else {
-                    ((frameTimeNanos - lastFrameNs) / 1_000_000f).coerceIn(0f, 100f)
+                val dt = ((frameTimeNanos - lastFrameNs) / 1_000_000f).coerceAtLeast(0f)
+                // Every second / third / fourth vsync on 60 / 90 / 120 Hz panels.
+                // Integrate the whole interval so the beat doesn't change with refresh rate.
+                if (motion.restingBall && dt < 30f) {
+                    Choreographer.getInstance().postFrameCallback(this)
+                    return
                 }
                 lastFrameNs = frameTimeNanos
                 val enabled = ValueAnimator.areAnimatorsEnabled()
-                if (enabled) motion.advance(dt) else motion.settle()
-                invalidate()
-                if (enabled && motion.needsFrame) {
-                    Choreographer.getInstance().postFrameCallback(this)
+                val previousExit = motion.exit
+                if (enabled) {
+                    motion.advance(if (mode == SiriWaveMode.DONE) dt else min(dt, 100f))
                 } else {
-                    stopLoop()
+                    motion.settle()
+                }
+                if (previousExit != motion.exit) onExitAlpha(1f - motion.exit)
+                invalidate()
+                when {
+                    !enabled -> stopLoop()
+                    motion.holdRemainingMs > 0f -> Choreographer.getInstance()
+                        .postFrameCallbackDelayed(this, motion.holdRemainingMs.toLong())
+                    // Skip early vsyncs on fast panels. Leave a frame of scheduling
+                    // margin and let the timestamp check above select the actual vsync.
+                    motion.restingBall -> Choreographer.getInstance().postFrameCallbackDelayed(this, 15L)
+                    motion.needsFrame -> Choreographer.getInstance().postFrameCallback(this)
+                    else -> stopLoop()
                 }
             }.onFailure(fail)
         }
@@ -109,7 +137,7 @@ class WaveformView(context: Context, private val fail: (Throwable) -> Unit) : Vi
         }
         if (!motion.needsFrame) return
         looping = true
-        lastFrameNs = 0L
+        lastFrameNs = System.nanoTime()
         Choreographer.getInstance().postFrameCallback(frameCallback)
     }
 
@@ -151,10 +179,9 @@ class WaveformView(context: Context, private val fail: (Throwable) -> Unit) : Vi
         }
 
     private val density = resources.displayMetrics.density
-    private val sampleX = FloatArray(SEGMENTS + 1) { 2f * it / SEGMENTS - 1f }
-    private val taper = FloatArray(sampleX.size) { SiriLogic.spindle(sampleX[it]) }
-    private val pulseSamples = FloatArray(sampleX.size)
-    private val centres = FloatArray(sampleX.size)
+    private val samples = SiriLogic.RibbonSamples(SEGMENTS)
+    private val outerGlow = Path()
+    private val innerGlow = Path()
     private val band = Path()
     private val middle = Path()
     private val core = Path()
@@ -166,29 +193,32 @@ class WaveformView(context: Context, private val fail: (Throwable) -> Unit) : Vi
     private val coreGradients = gradients(core = true)
     private val silk = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val glow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL_AND_STROKE
-        strokeJoin = Paint.Join.ROUND
-    }
-    private val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-    private val sweep = LinearGradient(
-        -1f, 0f, 1f, 0f,
-        intArrayOf(0x003096FF, 0x632794FF, 0xD050DFEC.toInt(), 0x557646F9, 0x007646F9),
-        null, Shader.TileMode.CLAMP,
-    )
-    private val sweepPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = sweep }
+    private val glow = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val shellPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val shellBounds = RectF()
+    private val mesh = FloatArray(2 * (MESH_COLUMNS + 1) * (MESH_ROWS + 1))
 
-    private fun halo(inner: Int, outer: Int) = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG).apply {
+    // Leave a texel of transparent padding for bilinear filtering at the silhouette.
+    private val shell = Bitmap.createBitmap(TEXTURE_SIZE, TEXTURE_SIZE, Bitmap.Config.ARGB_8888).apply {
+        val centre = TEXTURE_SIZE / 2f
+        val radius = centre - 1f
+        val canvas = Canvas(this)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)
+        paint.color = SiriLogic.MARBLE_INK
+        canvas.drawCircle(centre, centre, radius, paint)
+        paint.alpha = 255
+        paint.shader = RadialGradient(
+            centre, centre, radius, SiriLogic.rimColors(), SiriLogic.rimStops(), Shader.TileMode.CLAMP,
+        )
+        canvas.drawCircle(centre, centre, radius, paint)
+    }
+    private val errorHalo = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG).apply {
         shader = RadialGradient(
             0f, 0f, WAVE_HEIGHT_DP / 2f,
-            intArrayOf(inner, outer, outer and 0xFFFFFF),
+            intArrayOf(0x62920730, 0x50AC0530, 0x00AC0530),
             floatArrayOf(0f, 0.62f, 1f), Shader.TileMode.CLAMP,
         )
     }
-
-    private val openingHalo = halo(0x1428206F, 0x603D4EDD)
-    private val completionHalo = halo(0x242CE890, 0x9A0ACC87.toInt())
-    private val errorHalo = halo(0x62920730, 0x50AC0530)
 
     override fun onDraw(canvas: Canvas) {
         runCatching { drawContent(canvas) }.onFailure(fail)
@@ -200,121 +230,102 @@ class WaveformView(context: Context, private val fail: (Throwable) -> Unit) : Vi
         if (opacity <= 0f || width == 0 || height == 0) return
         val save = canvas.save()
         canvas.translate(width / 2f, height / 2f)
-        val scale = min(density, min(width / COMPACT_WIDTH_DP, height / WAVE_HEIGHT_DP))
-        canvas.scale(scale, scale)
-        canvas.translate(motion.errorShiftDp, 0f)
-        val travel = motion.transition
-        val breath = 1f + 0.042f * travel - 0.035f * motion.waitingBreath
+        val scaleY = SiriLogic.drawingScaleY(width, height, density)
+        val scaleX = SiriLogic.lerp(scaleY, min(density, width / COMPACT_WIDTH_DP), motion.twist.open)
+        canvas.scale(scaleX, scaleY)
+        canvas.translate(motion.errorShiftDp, -3f * motion.exit)
+        val breath = motion.finishScale * (1f - 0.035f * motion.waitingBreath)
         canvas.scale(breath, breath)
-        drawAtmosphere(canvas, opacity, travel)
+        if (motion.twist.rim > 0f) drawShell(canvas, opacity)
+        val error = motion.amount(SiriWaveMode.ERROR)
+        if (error > 0f) {
+            errorHalo.alpha = (255f * error * opacity).toInt()
+            canvas.drawCircle(0f, 0f, WAVE_HEIGHT_DP / 2f, errorHalo)
+        }
 
-        for (i in sampleX.indices) pulseSamples[i] = motion.pulseAt(sampleX[i])
-        for (index in SiriLogic.ribbons.indices) drawRibbon(canvas, index, opacity, travel)
+        if (motion.joined == 1f) {
+            // The three opaque contours now coincide. Keep the front one through the exit.
+            drawRibbon(canvas, SiriLogic.ribbons.lastIndex, opacity)
+        } else {
+            if (motion.twist.open > 0f) {
+                for (i in samples.u.indices) samples.pulses[i] = motion.pulseAt(samples.u[i])
+            }
+            for (index in SiriLogic.ribbons.indices) drawRibbon(canvas, index, opacity)
+        }
         canvas.restoreToCount(save)
     }
 
-    private fun drawAtmosphere(canvas: Canvas, opacity: Float, travel: Float) {
-        val p = SiriLogic.clamp01(motion.progress)
-        val shell = (1f - SiriLogic.ease(p / 0.42f)) * opacity
-        if (shell > 0f) {
-            // Uniform translucent depth and a single faint contour. Nothing specular.
-            val radius = RADIUS + 6f * SiriLogic.ease(p / 0.52f)
-            fill.color = 0xFF0A1025.toInt()
-            fill.alpha = (64f * shell).toInt()
-            canvas.drawCircle(0f, 0f, radius, fill)
-            ring(canvas, radius, 0xFF92A0BB.toInt(), 0.23f * shell, 0.7f)
+    private fun drawShell(canvas: Canvas, opacity: Float) {
+        val twist = motion.twist
+        val padding = TEXTURE_SIZE.toFloat() / (TEXTURE_SIZE - 2)
+        shellPaint.alpha = (255f * opacity * twist.rim).toInt()
+        if (twist.stretch == 0f) {
+            // No mesh upload during the continuous ball animation.
+            val w = twist.shellSpanDp * padding
+            val h = twist.shellScaleY(0f) * padding
+            shellBounds.set(-w, -h, w, h)
+            canvas.drawBitmap(shell, null, shellBounds, shellPaint)
+            return
         }
-        if (travel > 0f) {
-            val light = travel * opacity
-            drawHalo(canvas, openingHalo, light)
-            ring(canvas, 22f + 8f * p, 0xFF627EFF.toInt(), 0.32f * light, 1.25f - 0.75f * p)
+        for (column in 0..MESH_COLUMNS) {
+            val u = (2f * column / MESH_COLUMNS - 1f) * padding
+            val centre = twist.axisDp(u)
+            val height = twist.shellScaleY(u)
+            for (row in 0..MESH_ROWS) {
+                val i = 2 * (row * (MESH_COLUMNS + 1) + column)
+                mesh[i] = u * twist.shellSpanDp
+                mesh[i + 1] = centre + height * (2f * row / MESH_ROWS - 1f) * padding
+            }
         }
-        val error = motion.amount(SiriWaveMode.ERROR)
-        if (error > 0f) drawHalo(canvas, errorHalo, error * opacity)
-        if (motion.bloom > 0f) drawHalo(canvas, completionHalo, opacity * motion.bloom)
-        if (motion.ringAlpha > 0f) {
-            val wave = motion.ringProgress
-            val radius = 17f + 14f * wave
-            val light = motion.ringAlpha * opacity
-            ring(canvas, radius, 0xFF1DEA9D.toInt(), 0.18f * light, 4f)
-            ring(canvas, radius, 0xFFF0C769.toInt(), 0.64f * light, 1.35f - 0.88f * wave)
-        }
+        // Only the collapsing rim loses density. The paths stay solid through the pull.
+        canvas.drawBitmapMesh(shell, MESH_COLUMNS, MESH_ROWS, mesh, 0, null, 0, shellPaint)
     }
 
-    private fun drawHalo(canvas: Canvas, paint: Paint, alpha: Float) {
-        paint.alpha = (255f * alpha).toInt()
-        canvas.drawCircle(0f, 0f, WAVE_HEIGHT_DP / 2f, paint)
-    }
-
-    private fun ring(canvas: Canvas, radius: Float, color: Int, alpha: Float, width: Float) {
-        outline.color = color
-        outline.alpha = (255f * alpha).toInt()
-        outline.strokeWidth = width
-        canvas.drawCircle(0f, 0f, radius, outline)
-    }
-
-    private fun trace(path: Path, span: Float, halfWidth: Float) {
+    private fun trace(path: Path, weight: Float, outsetDp: Float = 0f) {
+        samples.trace(motion.twist, weight, outsetDp)
+        val points = samples.points
         path.rewind()
-        path.moveTo(-span, centres[0])
-        for (i in 1..SEGMENTS) path.lineTo(sampleX[i] * span, centres[i] - taper[i] * halfWidth)
-        for (i in SEGMENTS - 1 downTo 0) path.lineTo(sampleX[i] * span, centres[i] + taper[i] * halfWidth)
+        path.moveTo(points[0], points[1])
+        for (i in 2 until points.size step 2) path.lineTo(points[i], points[i + 1])
         path.close()
     }
 
-    private fun drawRibbon(canvas: Canvas, index: Int, opacity: Float, travel: Float) {
-        val ribbon = SiriLogic.ribbons[index]
-        val open = SiriLogic.ribbonProgress(motion.progress, index)
-        val span = SiriLogic.halfSpanDp(ribbon, open)
-        val width = SiriLogic.halfWidthDp(ribbon, open)
-        // Allow the span to overshoot. Keep vertical excursions inside the drawing area.
-        val shape = SiriLogic.clamp01(open)
-        for (i in sampleX.indices) {
-            centres[i] = SiriLogic.ribbonYDp(
-                ribbon, sampleX[i], shape, motion.phaseSec, motion.speed, pulseSamples[i],
-            )
-        }
-        trace(band, span, width)
-        trace(middle, span, 0.66f * width)
-        trace(core, span, 0.29f * width)
+    private fun drawRibbon(canvas: Canvas, index: Int, opacity: Float) {
+        samples.prepare(motion, index)
+        val shape = samples.open
+        trace(band, 1f)
+        trace(middle, samples.middleWeight)
+        trace(core, samples.coreWeight)
 
-        val drift = SiriLogic.colorDrift(ribbon, motion.colorSec)
-        val shaderWidth = 3f * span
-        matrix.setScale(shaderWidth, 1f)
-        matrix.postTranslate(-shaderWidth * (0.5f + drift), 0f)
-        val bodyShader = bodyGradients[index]
-        val coreShader = coreGradients[index]
-        bodyShader.setLocalMatrix(matrix)
-        coreShader.setLocalMatrix(matrix)
-
-        val front = index == SiriLogic.ribbons.lastIndex
-        val alpha = opacity * if (front) 1f else 0.78f
         val tint = motion.tint
         val tone = Color.alpha(tint) / 255f
-        val middleColor = SiriLogic.spectrumColor(0.5f, drift, core = true)
-        glow.color = SiriLogic.mixColor(middleColor, tint, tone)
-        // Two translucent widths give the out-of-focus silhouette without a blur pass.
-        val haze = softness + 0.45f * travel + if (front) 0f else 0.12f
-        val radiance = alpha * (1f - motion.amount(SiriWaveMode.STOPPED))
-        glow.alpha = ((13f + 20f * haze) * radiance).toInt()
-        glow.strokeWidth = 3.5f + 3.5f * shape + 7f * haze
-        canvas.drawPath(band, glow)
-        glow.alpha = ((28f + 32f * haze) * radiance).toInt()
-        glow.strokeWidth = 1.5f + 2.8f * haze
-        canvas.drawPath(band, glow)
+        val drift = samples.drift
+        val shaderWidth = samples.shaderWidth
+        val bodyShader = bodyGradients[index]
+        val coreShader = coreGradients[index]
+        if (tone < 1f) {
+            matrix.setScale(shaderWidth, 1f)
+            matrix.postTranslate(-shaderWidth * (0.5f + drift), 0f)
+            bodyShader.setLocalMatrix(matrix)
+            coreShader.setLocalMatrix(matrix)
+        }
 
-        val flash = travel * alpha * (1f - 0.65f * tone)
-        if (flash > 0f) {
-            val shift = 0.82f * travel
-            val save = canvas.save()
-            canvas.translate(-0.5f * shift, -shift)
-            fill.color = 0xFF2446FF.toInt()
-            fill.alpha = (94f * flash).toInt()
-            canvas.drawPath(band, fill)
-            canvas.translate(shift, 2f * shift)
-            fill.color = 0xFFDD1645.toInt()
-            fill.alpha = (76f * flash).toInt()
-            canvas.drawPath(band, fill)
-            canvas.restoreToCount(save)
+        val front = index == SiriLogic.ribbons.lastIndex
+        val alpha = opacity * samples.alpha
+        // Taper the haze with the fabric. A constant-width stroke rounds the tips
+        // and fills the small gaps between them.
+        val haze = softness + 0.24f * motion.twist.torque + if (front) 0f else 0.12f
+        val radiance = alpha * (1f - motion.amount(SiriWaveMode.STOPPED)) *
+            (1f - motion.joined) * SiriLogic.lerp(0.6f, 1f, shape)
+        if (radiance > 0f) {
+            val middleColor = SiriLogic.spectrumColor(0.5f, drift, core = true)
+            glow.color = SiriLogic.mixColor(middleColor, tint, tone)
+            trace(outerGlow, 1f, 1.75f + 1.75f * shape + 3.5f * haze)
+            trace(innerGlow, 1f, 0.75f + 1.4f * haze)
+            glow.alpha = ((13f + 20f * haze) * radiance).toInt()
+            canvas.drawPath(outerGlow, glow)
+            glow.alpha = ((28f + 32f * haze) * radiance).toInt()
+            canvas.drawPath(innerGlow, glow)
         }
 
         val focus = alpha * (1f - 0.74f * softness)
@@ -322,13 +333,6 @@ class WaveformView(context: Context, private val fail: (Throwable) -> Unit) : Vi
         drawLayer(canvas, band, bodyShader, focus, edgeTint, tone)
         drawLayer(canvas, middle, coreShader, focus * 0.46f, tint, tone)
         drawLayer(canvas, core, coreShader, focus * (1f - 0.8f * softness), tint, tone)
-        if (flash > 0f) {
-            matrix.setScale(0.44f * span, 1f)
-            matrix.postTranslate((shape - 0.5f) * 2.9f * span, 0f)
-            sweep.setLocalMatrix(matrix)
-            sweepPaint.alpha = (178f * flash).toInt()
-            canvas.drawPath(band, sweepPaint)
-        }
     }
 
     private fun drawLayer(
@@ -393,14 +397,10 @@ class VeilView(context: Context, private val fail: (Throwable) -> Unit) : View(c
 /**
  * Siri-style top overlay: gradient veil + waveform + borderless input.
  *
- * Touch pass-through design (two windows):
- *  - Veil window: full width, top strip only, FLAG_NOT_TOUCHABLE — it can
- *    never intercept a touch, so the app underneath keeps working.
- *  - Interactive window: only as big as the current hot zone (256x92dp
- *    compact, full-width strip when expanded) with FLAG_NOT_TOUCH_MODAL.
- *    Everything outside that rectangle reaches the app below untouched.
- * This avoids relying on per-pixel alpha touch pass-through, which Android
- * does not support for overlay windows.
+ * The veil and compact artwork are non-touchable from creation. Only a separate
+ * transparent window receives compact taps. During an overlapping remote gesture
+ * remove its input channel and clear both visual windows without detaching the
+ * animation. In expanded mode the panel itself handles input.
  *
  * Fuse rule (learned the hard way): every window operation is runCatching;
  * any failure disables the siri_enabled pref, tears down, and never retries
@@ -424,9 +424,16 @@ class SiriOverlayManager(private val context: Context) {
     private var lastActionAtMs = 0L
     private var lastReplyAtMs = 0L
     private var lastStatusText = ""
+    private var completionAtMs: Long? = null
     private var hideGeneration = 0L
     private var lastClickAtMs = 0L
     private var keyboardHeightPx = 0
+    private var touchOwner: View? = null
+    private val userTouching get() = touchOwner != null
+    private val releaseTouch = Runnable { touchOwner = null }
+    private var touchView: View? = null
+    private val gestureWindow = SiriGestureWindow()
+    private var handoff: GestureHandoff? = null
     private var typewriterFull = ""
     private var typewriterShown = 0
 
@@ -463,12 +470,35 @@ class SiriOverlayManager(private val context: Context) {
         morphAnimator = null
     }
 
-    private val listener: (ControlGate.Snapshot) -> Unit = {
-        handler.post { guarded { render(ControlGate.snapshot()) } }
+    private val listener: (ControlGate.Snapshot) -> Unit = { event ->
+        handler.post {
+            guarded {
+                val latest = ControlGate.snapshot()
+                // DONE and its trailing IDLE sometimes arrive in the same main-loop turn.
+                val justFinished = event.phase == ControlGate.Phase.DONE &&
+                    latest.phase == ControlGate.Phase.IDLE &&
+                    latest.lastActionAtMs == event.lastActionAtMs &&
+                    SiriLogic.ownsCompletion(latest, event.doneAtMs, lastReplyAtMs)
+                render(if (justFinished) event else latest)
+            }
+        }
     }
 
     private val dismissReply = Runnable {
         guarded { if (mode == UiMode.REPLY) collapseExpanded() }
+    }
+
+    private val dismissCompletion = Runnable {
+        guarded {
+            val stamp = completionAtMs ?: return@guarded
+            val snap = ControlGate.snapshot()
+            if (mode == UiMode.COMPACT && SiriLogic.ownsCompletion(snap, stamp, lastReplyAtMs)) {
+                // The check, label and veil have already exited together.
+                teardownWindows()
+            } else {
+                render(snap)
+            }
+        }
     }
 
     private val ticker = object : Runnable {
@@ -547,6 +577,25 @@ class SiriOverlayManager(private val context: Context) {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getBoolean(PREF_ENABLED, true)
 
+        private const val FRAME_TIMEOUT_MS = 200L
+        // Main thread only. Stay registered while the touch window is detached.
+        private var activeInstance: SiriOverlayManager? = null
+
+        internal fun prepareGesture(request: SiriGesture) {
+            val manager = activeInstance
+            when {
+                SiriInputActivity.showing -> {
+                    Log.d(TAG, "gesture=${request.traceId} sent=false reason=inputActivity")
+                    request.refuse()
+                }
+                manager == null -> {
+                    Log.d(TAG, "gesture=${request.traceId} no overlay")
+                    request.dispatch()
+                }
+                else -> manager.routeGesture(request)
+            }
+        }
+
         /** Siri is actually on screen duty: pref on + overlay permission. */
         fun isActive(context: Context): Boolean =
             isEnabled(context) && Settings.canDrawOverlays(context)
@@ -593,7 +642,14 @@ class SiriOverlayManager(private val context: Context) {
             context.resources.displayMetrics.heightPixels
         }
 
-    private fun overlayType(): Int = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+    // On S+ two overlapping application overlays (veil + opaque window) exceed the
+    // combined obscuring-opacity limit even with FLAG_NOT_TOUCHABLE. The service's
+    // accessibility windows are trusted. Keep the existing permission check and alpha.
+    private fun overlayType(): Int = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+    } else {
+        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+    }
 
     private fun compactWidthPx(): Int = min(dp(COMPACT_WIDTH_DP), screenWidthPx())
 
@@ -610,7 +666,7 @@ class SiriOverlayManager(private val context: Context) {
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             android.graphics.PixelFormat.TRANSLUCENT,
         ).apply {
-            // Android 12+ checks the window opacity, even for transparent pixels.
+            // Preserve the existing veil opacity independently of window type.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 alpha = min(0.79f, context.getSystemService(android.hardware.input.InputManager::class.java)
                     ?.maximumObscuringOpacityForTouch ?: 0.79f)
@@ -622,7 +678,8 @@ class SiriOverlayManager(private val context: Context) {
         val rParams = WindowManager.LayoutParams(
             compactWidthPx(), dp(COMPACT_HEIGHT_DP),
             overlayType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             android.graphics.PixelFormat.TRANSLUCENT,
@@ -631,7 +688,7 @@ class SiriOverlayManager(private val context: Context) {
             x = 0; y = statusBarHeightPx() + dp(2f)
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }
-        // Veil first so the interactive window sits above it.
+        // Veil first so the artwork sits above it.
         windowManager.addView(veil, vParams)
         try {
             windowManager.addView(root, rParams)
@@ -641,10 +698,21 @@ class SiriOverlayManager(private val context: Context) {
         }
         veilView = veil; veilParams = vParams
         rootView = root; rootParams = rParams
+        activeInstance = this
     }
 
     private fun teardownWindows() {
+        if (activeInstance === this) activeInstance = null
+        handler.removeCallbacks(releaseTouch)
+        touchOwner = null
+        gestureWindow.cancel()
+        runCatching { handoff?.artwork?.stopObserving() }
+        runCatching { handoff?.veil?.stopObserving() }
+        handoff = null
+        runCatching { removeTouchWindow() }
         hideGeneration++
+        handler.removeCallbacks(dismissCompletion)
+        completionAtMs = null
         handler.removeCallbacks(typewriterTick)
         handler.removeCallbacks(dismissReply)
         runCatching { cancelMorph() }
@@ -652,6 +720,7 @@ class SiriOverlayManager(private val context: Context) {
         runCatching { presenceAnimator?.cancel() }
         presenceAnimator = null
         runCatching { replyText?.animate()?.cancel() }
+        runCatching { statusText?.animate()?.cancel() }
         runCatching { waveform?.stopLoop() }
         runCatching { rootView?.animate()?.cancel() }
         runCatching { veilView?.animate()?.cancel() }
@@ -680,19 +749,65 @@ class SiriOverlayManager(private val context: Context) {
             includeFontPadding = false
         }
 
-    private fun buildRoot(): FrameLayout {
-        val root = object : FrameLayout(context) {
-            override fun dispatchDraw(canvas: Canvas) {
-                runCatching { super.dispatchDraw(canvas) }.onFailure(::fuse)
-            }
-
-            override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean =
-                runCatching { super.dispatchTouchEvent(event) }.onFailure(::fuse).getOrDefault(false)
+    private inner class OverlayFrame : FrameLayout(this@SiriOverlayManager.context) {
+        override fun dispatchDraw(canvas: Canvas) {
+            runCatching { super.dispatchDraw(canvas) }.onFailure(::fuse)
         }
+
+        private fun current() = this@SiriOverlayManager.rootView === this || touchView === this
+
+        // Observe the whole stream even when an expanded child consumes the events.
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean = runCatching {
+            if (!current()) return@runCatching false
+            // The touch window is gone during the publication wait. If Android
+            // still reports an outside DOWN to the artwork, yield without
+            // consuming the event or inspecting its location.
+            if (event.actionMasked == MotionEvent.ACTION_OUTSIDE && handoff != null) {
+                if (gestureWindow.cancelBeforeFirstSend()) {
+                    syncInputWindows()
+                    Log.d(TAG, "outside DOWN cancelled pending gestures, restored compact window")
+                }
+                return@runCatching false
+            }
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                this@SiriOverlayManager.handler.removeCallbacks(releaseTouch)
+                touchOwner = this
+                gestureWindow.cancelWaiting()
+                if (!gestureWindow.passing && handoff != null) syncInputWindows()
+                Log.d(TAG, "overlay DOWN mode=$mode compactTouch=${touchView === this} device=${event.deviceId}")
+            }
+            val handled = super.dispatchTouchEvent(event)
+            if (touchOwner === this) {
+                when (event.actionMasked) {
+                    // View may post performClick(). Keep priority until that click can pause control.
+                    MotionEvent.ACTION_UP -> this@SiriOverlayManager.handler.post(releaseTouch)
+                    MotionEvent.ACTION_CANCEL -> touchOwner = null
+                }
+            }
+            handled
+        }.onFailure(::fuse).getOrDefault(false)
+
+        override fun onWindowVisibilityChanged(visibility: Int) {
+            if (visibility != View.VISIBLE && touchOwner === this) touchOwner = null
+            runCatching { super.onWindowVisibilityChanged(visibility) }.onFailure(::fuse)
+        }
+
+        override fun onDetachedFromWindow() {
+            if (touchOwner === this) touchOwner = null
+            runCatching { super.onDetachedFromWindow() }.onFailure(::fuse)
+        }
+    }
+
+    private fun buildRoot(): FrameLayout {
+        val root = OverlayFrame()
         root.setBackgroundColor(Color.TRANSPARENT)
 
-        // The entire compact window is the tap/long-press target.
-        val wave = WaveformView(context, ::fuse)
+        val wave = WaveformView(context, ::fuse) { alpha ->
+            if (completionAtMs != null) {
+                statusText?.alpha = alpha
+                veilView?.alpha = alpha
+            }
+        }
         waveform = wave
         val status = textView(13f, 0xFFBCBDC7.toInt(), medium = true).apply {
             gravity = Gravity.CENTER
@@ -703,20 +818,15 @@ class SiriOverlayManager(private val context: Context) {
         val compact = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            contentDescription = context.getString(R.string.siri_compact_desc)
-            addView(
-                wave,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(WAVE_HEIGHT_DP)),
-            )
+            // Share the fixed 92 dp hit area with the label, including at large font scales.
+            addView(wave, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
             addView(
                 status,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { topMargin = dp(4f) },
+                ).apply { topMargin = dp(STATUS_GAP_DP) },
             )
-            setOnClickListener { onCompactTap() }
-            setOnLongClickListener { onCompactLongPress() }
         }
         compactBox = compact
         root.addView(
@@ -875,7 +985,265 @@ class SiriOverlayManager(private val context: Context) {
         return root
     }
 
+    // ------------------------------------------------------ gesture dispatch
+
+    private fun compactMode() = mode == UiMode.COMPACT && expandedBox?.visibility == View.GONE
+
+    private fun removeTouchWindow() {
+        val touch = touchView ?: return
+        windowManager.removeViewImmediate(touch)
+        touchView = null
+    }
+
+    // FLAG_NOT_TOUCHABLE alone doesn't describe occlusion. Android S+ normally trusts
+    // TYPE_ACCESSIBILITY_OVERLAY. Also make each non-touchable window fully transparent
+    // to WM for the stroke. View.alpha and the pixels painted by the gradient are separate.
+    private inner class HiddenWindow(
+        private val view: View,
+        private val params: WindowManager.LayoutParams,
+    ) : ViewTreeObserver.OnPreDrawListener {
+        private val visual = SiriWindowClearance.Visual(params.alpha)
+        private val watchFlag = if (view === rootView) {
+            WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH and params.flags.inv()
+        } else 0
+        val clear: Boolean get() = visual.clear(
+            view.isAttachedToWindow, params.alpha,
+            params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE != 0,
+        )
+
+        fun hide() {
+            view.viewTreeObserver.addOnPreDrawListener(this)
+            params.alpha = 0f
+            params.flags = params.flags or watchFlag
+            windowManager.updateViewLayout(view, params)
+        }
+
+        override fun onPreDraw(): Boolean {
+            guarded {
+                visual.traversed = true
+                stopObserving()
+            }
+            return true
+        }
+
+        fun stopObserving() {
+            view.viewTreeObserver.takeIf { it.isAlive }?.removeOnPreDrawListener(this)
+        }
+
+        fun restore() {
+            stopObserving()
+            // The veil can resize during the gesture. Restore only the fields we changed.
+            params.alpha = visual.savedAlpha
+            params.flags = params.flags and watchFlag.inv()
+            windowManager.updateViewLayout(view, params)
+        }
+    }
+
+    private inner class GestureHandoff(root: View) {
+        val touch = touchView
+        val artwork = HiddenWindow(root, checkNotNull(rootParams))
+        val veil = HiddenWindow(checkNotNull(veilView), checkNotNull(veilParams))
+        val clearance = SiriWindowClearance(SystemClock.uptimeMillis())
+        val detached get() = touchView == null && touch?.parent == null && touch?.isAttachedToWindow != true
+
+        fun begin() {
+            removeTouchWindow()
+            artwork.hide()
+            veil.hide()
+        }
+    }
+
+    private fun syncInputWindows() {
+        val root = rootView ?: return
+        val params = rootParams ?: return
+        if (!gestureWindow.passing) {
+            handoff?.let {
+                it.artwork.restore()
+                it.veil.restore()
+                handoff = null
+            }
+        }
+        val target = gestureWindow.target(visible, compactMode(), completionAtMs != null)
+        if (target != SiriGestureWindow.Target.COMPACT) removeTouchWindow()
+
+        // Restore the artwork alpha before copying these params into a new input window.
+        val flag = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        val nextFlags = if (target == SiriGestureWindow.Target.PANEL) {
+            params.flags and flag.inv()
+        } else {
+            params.flags or flag
+        }
+        if (params.flags != nextFlags) {
+            params.flags = nextFlags
+            windowManager.updateViewLayout(root, params)
+        }
+        if (target != SiriGestureWindow.Target.COMPACT || touchView != null) return
+
+        // Same gravity, insets and dimensions as the compact artwork, without its transforms.
+        val touchParams = WindowManager.LayoutParams().apply {
+            copyFrom(params)
+            flags = params.flags and flag.inv()
+            title = "SiriCompactTouch"
+        }
+        val touch = OverlayFrame().apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            contentDescription = context.getString(R.string.siri_compact_desc)
+            setOnClickListener { if (touchView === this) onCompactTap() }
+            setOnLongClickListener { touchView === this && onCompactLongPress() }
+        }
+        windowManager.addView(touch, touchParams)
+        touchView = touch
+    }
+
+    private fun windowBounds(view: View): SiriGestureWindow.Bounds? {
+        if (!view.isAttachedToWindow || !view.isLaidOut || view.isLayoutRequested) return null
+        val screen = IntArray(2).also(view::getLocationOnScreen)
+        val local = IntArray(2).also(view::getLocationInWindow)
+        return SiriGestureWindow.Bounds(screen[0] - local[0], screen[1] - local[1], view.width, view.height)
+    }
+
+    private fun windowState(view: View?): String {
+        if (view == null) return "{attached=false visible=false absent}"
+        val lp = view.layoutParams as? WindowManager.LayoutParams
+        val shown = view.isShown && view.windowVisibility == View.VISIBLE
+        return "{attached=${view.isAttachedToWindow} visible=$shown alpha=${lp?.alpha} " +
+            "viewAlpha=${view.alpha} flags=0x${lp?.flags?.toString(16)} type=${lp?.type}}"
+    }
+
+    // These are client-side window properties. Never log a View, its text or its description.
+    private fun traceWindows(request: SiriGesture, stage: String) {
+        Log.d(TAG, "gesture=${request.traceId} $stage mode=$mode touching=$userTouching " +
+            "artwork=${windowState(rootView)} veil=${windowState(veilView)} " +
+            "touch=${windowState(touchView ?: handoff?.touch)}")
+    }
+
+    private fun routeGesture(request: SiriGesture) {
+        runCatching {
+            val root = rootView ?: return request.refuse()
+            val bounds = windowBounds(touchView ?: root)
+            val compact = compactMode()
+            // Err towards clearing the window at its edges, without enlarging the real hit area.
+            val margin = if (compact) ViewConfiguration.get(context).scaledTouchSlop else 0
+            val route = gestureWindow.route(request, bounds?.padded(margin), compact, userTouching)
+            traceWindows(request, "points=${request.coordinates} route=$route bounds=$bounds margin=$margin")
+            when (route) {
+                SiriGestureWindow.Route.REFUSE -> request.refuse()
+                SiriGestureWindow.Route.DIRECT -> request.dispatch()
+                SiriGestureWindow.Route.DETACH -> detachForGesture(root, request)
+            }
+        }.onFailure { request.refuse(); fuse(it) }
+    }
+
+    private fun detachForGesture(root: View, request: SiriGesture) {
+        val timeout = Runnable {
+            guarded {
+                if (rootView === root && gestureWindow.isWaiting(request)) {
+                    val current = handoff
+                    traceWindows(request, "timeout sent=false detached=${current?.detached} " +
+                        "artworkClear=${current?.artwork?.clear} veilClear=${current?.veil?.clear}")
+                    request.refuse()
+                    finishPassthrough(request)
+                }
+            }
+        }
+        handler.postDelayed(timeout, FRAME_TIMEOUT_MS)
+        // The input phase of the first frame runs before this callback. Keep the real
+        // touch target until then so a queued finger DOWN can cancel waiting requests.
+        val frames = Choreographer.getInstance()
+        val check = object : Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                guarded {
+                    if (rootView !== root || !gestureWindow.isWaiting(request)) {
+                        handler.removeCallbacks(timeout)
+                        return@guarded
+                    }
+                    if (!request.pending || userTouching || !compactMode() || SiriInputActivity.showing) {
+                        handler.removeCallbacks(timeout)
+                        traceWindows(request, "cancelledBeforeSend sent=false")
+                        request.refuse()
+                        finishPassthrough(request)
+                        return@guarded
+                    }
+                    // A second gesture must wait on the original removed View and both
+                    // original relayouts. Never snapshot zero as the restore alpha.
+                    val current = handoff ?: GestureHandoff(root).also {
+                        handoff = it
+                        it.begin()
+                        traceWindows(request, "clearing detached=${it.detached}")
+                    }
+                    val now = SystemClock.uptimeMillis()
+                    if (!current.clearance.ready(now, current.detached, current.artwork.clear, current.veil.clear)) {
+                        frames.postFrameCallback(this)
+                        return@guarded
+                    }
+                    handler.removeCallbacks(timeout)
+                    traceWindows(request, "beforeSend detached=${current.detached} " +
+                        "clearMs=${now - current.clearance.startedAtMs}")
+                    injectAfterRemoval(request, current)
+                }
+            }
+        }
+        frames.postFrameCallback(check)
+    }
+
+    private fun injectAfterRemoval(request: SiriGesture, current: GestureHandoff) {
+        val watchdog = Runnable {
+            guarded {
+                Log.w(TAG, "gesture=${request.traceId} callback=missing")
+                finishPassthrough(request)
+            }
+        }
+        val sent = gestureWindow.dispatchDetached(
+            request, current.detached, compactMode() && !SiriInputActivity.showing, userTouching,
+        ) {
+            handler.removeCallbacks(watchdog)
+            guarded { finishPassthrough(request) }
+        }
+        traceWindows(request, "afterSend detached=${current.detached} sent=$sent")
+        if (sent) handler.postDelayed(watchdog, request.callbackTimeoutMs)
+        else finishPassthrough(request)
+    }
+
+    private fun finishPassthrough(request: SiriGesture) {
+        if (!gestureWindow.finish(request)) {
+            Log.d(TAG, "gesture=${request.traceId} restore=false passing=${gestureWindow.passing}")
+            return
+        }
+        val elapsed = handoff?.let { SystemClock.uptimeMillis() - it.clearance.startedAtMs }
+        syncInputWindows()
+        traceWindows(request, "restore=true maskedMs=$elapsed")
+        // addView returns before the new View necessarily has a ViewRoot.
+        touchView?.let { touch ->
+            touch.post {
+                guarded { if (touchView === touch) traceWindows(request, "restored") }
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- render
+
+    private fun setCompletionWindow(stamp: Long?) {
+        if (rootView == null || rootParams == null) return
+        completionAtMs = stamp
+        handler.removeCallbacks(dismissCompletion)
+        val finishing = stamp != null
+        compactBox?.isEnabled = !finishing
+        if (finishing) {
+            compactBox?.cancelPendingInputEvents()
+            // Use a single uptime deadline, independent of the 500 ms status poll,
+            // frame delivery and the system animation scale.
+            handler.postDelayed(dismissCompletion, SiriLogic.DONE_MS)
+        } else {
+            // A new task or reply interrupted the shared exit.
+            statusText?.alpha = 1f
+            veilView?.let { veil ->
+                if (veil.alpha < 1f) {
+                    veil.animate().alpha(1f).setDuration(180).setInterpolator(boundedSpring).start()
+                }
+            }
+        }
+        syncInputWindows()
+    }
 
     private fun render(snap: ControlGate.Snapshot) {
         if (!started || breaker.tripped) return
@@ -887,6 +1255,18 @@ class SiriOverlayManager(private val context: Context) {
             lastReplyAtMs = snap.replyAtMs
             if (rootView != null) teardownWindows()
             return
+        }
+        // A pause or stop must restore local control even if Android has not yet
+        // acknowledged an earlier stroke. Its late callback no longer owns the UI.
+        if (gestureWindow.passing &&
+            (snap.phase == ControlGate.Phase.PAUSED || snap.phase == ControlGate.Phase.STOPPED)
+        ) {
+            gestureWindow.cancel()
+            syncInputWindows()
+        }
+        completionAtMs?.let { stamp ->
+            if (mode == UiMode.COMPACT && SiriLogic.ownsCompletion(snap, stamp, lastReplyAtMs)) return
+            setCompletionWindow(null)
         }
         // Fresh reply from shark (status state="reply").
         if (snap.replyAtMs > lastReplyAtMs && snap.reply.isNotEmpty()) {
@@ -930,7 +1310,9 @@ class SiriOverlayManager(private val context: Context) {
 
     private fun updateCompact(snap: ControlGate.Snapshot) {
         val waveMode = waveModeFor(snap)
-        waveform?.mode = waveMode
+        val completing = mode == UiMode.COMPACT && waveMode == SiriWaveMode.DONE
+        if (completing) setCompletionWindow(snap.doneAtMs)
+        waveform?.retarget(waveMode, completing)
         val text = when {
             waveMode == SiriWaveMode.STALLED -> context.getString(R.string.siri_stalled)
             snap.phase == ControlGate.Phase.PAUSED ->
@@ -950,7 +1332,7 @@ class SiriOverlayManager(private val context: Context) {
                 tv.text = text
                 tv.animate().cancel()
                 tv.alpha = 0.3f
-                tv.translationY = dpF(3f)
+                tv.translationY = -dpF(STATUS_GAP_DP)
                 tv.animate().alpha(1f).translationY(0f).setDuration(240)
                     .setInterpolator(boundedSpring).start()
             }
@@ -1053,6 +1435,7 @@ class SiriOverlayManager(private val context: Context) {
         }
         ensureWindows()
         visible = true
+        syncInputWindows()
         val veil = veilView ?: return
         val root = rootView ?: return
         if (!returning) {
@@ -1077,6 +1460,7 @@ class SiriOverlayManager(private val context: Context) {
         }
         visible = false
         cancelMorph()
+        syncInputWindows()
         val root = rootView
         val veil = veilView
         if (root == null || veil == null) {
@@ -1202,6 +1586,7 @@ class SiriOverlayManager(private val context: Context) {
     }
 
     private fun morphToExpanded(onDone: () -> Unit = {}) {
+        gestureWindow.cancel()
         ensureWindows()
         if (!visible) showWindows()
         val root = rootView ?: return
@@ -1215,6 +1600,7 @@ class SiriOverlayManager(private val context: Context) {
             expanded.scaleY = 0.90f
         }
         expanded.visibility = View.VISIBLE
+        syncInputWindows()
         val panelAlpha = expanded.alpha
         val panelY = expanded.translationY
         val panelScale = expanded.scaleX
@@ -1343,6 +1729,7 @@ class SiriOverlayManager(private val context: Context) {
                         expanded.alpha = 0f
                         compact.alpha = 1f
                         setFocusable(false)
+                        syncInputWindows()
                         render(ControlGate.snapshot())
                     }
                 }

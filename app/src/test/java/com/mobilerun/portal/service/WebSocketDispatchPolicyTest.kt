@@ -98,6 +98,13 @@ class WebSocketDispatchPolicyTest {
     }
 
     @Test
+    fun reverseStateIsIsolatedFromTapsAndRequiresItsOriginSocket() {
+        assertEquals(WebSocketDispatchBucket.STATE, WebSocketDispatchPolicy.bucketForNormalizedMethod("state"))
+        assertEquals(WebSocketDispatchBucket.COMMAND, WebSocketDispatchPolicy.bucketForNormalizedMethod("tap"))
+        assertEquals(true, WebSocketDispatchPolicy.requiresOriginSocket(WebSocketDispatchBucket.STATE))
+    }
+
+    @Test
     fun locationGet_runsOnItsOwnBucket() {
         assertEquals(
             WebSocketDispatchBucket.LOCATION,

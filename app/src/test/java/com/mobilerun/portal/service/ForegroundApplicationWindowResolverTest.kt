@@ -17,6 +17,21 @@ import org.junit.Test
 
 class ForegroundApplicationWindowResolverTest {
     @Test
+    fun observesKeyboardFromTheSameWindowListWithoutReadingItsRoot() {
+        val changes = mutableListOf<Boolean>()
+        val ime = window(2, 3, type = AccessibilityWindowInfo.TYPE_INPUT_METHOD, root = null)
+        val app = window(1, 1, root = null)
+        val event = event(AccessibilityEvent.TYPE_WINDOWS_CHANGED)
+        ForegroundApplicationWindowResolver.resolve(event, { changes.add(it) }) { listOf(ime) }
+        ForegroundApplicationWindowResolver.resolve(event, { changes.add(it) }) { emptyList() }
+        ForegroundApplicationWindowResolver.resolve(event, { changes.add(it) }) { listOf(app) }
+        assertEquals(listOf(true, false), changes)
+        verify(exactly = 0) { ime.root }
+        verify(exactly = 1) { ime.recycle() }
+        verify(exactly = 1) { app.recycle() }
+    }
+
+    @Test
     fun notificationAndContentEventsCannotReadWindowsOrProduceCandidates() {
         listOf(
             AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED,

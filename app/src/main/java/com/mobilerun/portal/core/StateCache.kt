@@ -6,7 +6,6 @@ import com.mobilerun.portal.events.model.EventType
 import com.mobilerun.portal.events.model.PortalEvent
 import com.mobilerun.portal.service.ReverseConnectionService
 import org.json.JSONObject
-import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
@@ -15,66 +14,64 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Cache + push layer for the `state` RPC (fork addition, 2026-12-31).
- *
- * Building the full accessibility tree on demand takes 1.8-2.8s on device,
- * which dominated phone-control latency. This cache keeps the last built
- * combined state JSON per `filter` variant and rebuilds it in the
- * background (debounced, single-flight) when accessibility events signal a
- * UI change, but only while the reverse WebSocket is connected, so an idle
- * phone does no speculative work.
- *
- * Freshness contract (never serve stale silently):
- *  - Every served snapshot carries cacheSeq / cacheAgeMs (age since capture
- *    START) / cacheDirty / cacheCaptureMs extra fields. Existing fields and
- *    shapes are unchanged.
- *  - Normal reads: serve cache when published <= [RESIDENCE_TTL_MS] ago and
- *    either clean (no observed change since capture) or dirty but
- *    <= [DIRTY_GRACE_MS] old. Otherwise trigger/wait for a rebuild
- *    (<= [WAIT_MS]); on timeout serve the stale snapshot explicitly flagged
- *    cacheDirty=true, or null if there is no snapshot at all.
- *  - fresh=true reads (safety-critical verification, e.g. recipient + input
- *    text before sending): always build live, never fall back to cache.
- *  - A monotonically increasing event generation detects changes during a
- *    build; dirty is derived from generation mismatch, never cleared
- *    unconditionally on publish.
- *
- * After each publish a sanitized STATE_CHANGED event (seq/ts/packageName/
- * activityName only, no screen text) is emitted via [EventHub], throttled
- * to at most one per [PUSH_MIN_GAP_MS] with trailing delivery.
+ * The debounce is only for speculative work. An RPC starts immediately or
+ * shares the one physical capture. A timed-out Binder call keeps its slot
+ * until it really returns, even across filter/compact variants.
  */
-object StateCache {
+internal object StateCache {
     private const val TAG = "StateCache"
     private const val DEBOUNCE_MS = 400L
     private const val MAX_DEBOUNCE_WAIT_MS = 1_500L
     private const val MIN_BUILD_GAP_MS = 1_500L
-    private const val BUILD_TIMEOUT_MS = 3_000L
-    private const val STALE_WAIT_MS = 800L
     private const val RESIDENCE_TTL_MS = 2_000L
     private const val DIRTY_GRACE_MS = 300L
-    private const val WAIT_MS = 4_000L
+    private const val WAIT_MS = 3_500L
     private const val PUSH_MIN_GAP_MS = 500L
+    private const val MAX_COMPACT_BYTES = 96 * 1024
+    private const val MAX_FULL_BYTES = 1024 * 1024
+
+    private data class Key(val filter: Boolean, val compact: Boolean, val region: StateRegion? = null)
+    private data class Flight(
+        val key: Key,
+        val budget: StateReadBudget,
+        val future: Future<Read>,
+    )
+
+    sealed interface Read
+    data class Failure(val reason: String) : Read
 
     data class Snapshot(
         val json: String,
         val seq: Long,
         val captureStartElapsed: Long,
         val publishedElapsed: Long,
-        val endGen: Long,
+        val generationAtStart: Long,
         val packageName: String,
         val activityName: String,
-    )
+        val partial: String?,
+    ) : Read {
+        fun asJson(): JSONObject = JSONObject(json).apply {
+            put("cacheSeq", seq)
+            put("cacheAgeMs", clockMs() - captureStartElapsed)
+            put("cacheDirty", partial != null || isDirty(this@Snapshot))
+            put("cacheCaptureMs", publishedElapsed - captureStartElapsed)
+            if (partial != null) {
+                put("partial", true)
+                put("degraded", true)
+                put("degradedReason", partial)
+            }
+        }
+    }
 
-    /** Builds the combined state JSON for a filter variant, or null on failure. */
     @Volatile
-    var builder: ((filter: Boolean) -> JSONObject?)? = null
+    var builder: ((Boolean, StateReadBudget) -> JSONObject?)? = null
 
     // Seams for JVM unit tests; production defaults use the real clock,
     // reverse-connection presence, and EventHub.
     @Volatile
     var clockMs: () -> Long = { System.nanoTime() / 1_000_000 }
     @Volatile
-    var reverseConnected: () -> Boolean = { ReverseConnectionService.getInstance() != null }
+    var reverseConnected: () -> Boolean = { ReverseConnectionService.getInstance()?.rpcCalls?.isOpen() == true }
     @Volatile
     var pushSink: (Snapshot) -> Unit = { snap ->
         EventHub.emit(
@@ -91,201 +88,190 @@ object StateCache {
 
     private val generation = AtomicLong(0)
     private val seqCounter = AtomicLong(0)
-    private val snapshots = mutableMapOf<Boolean, Snapshot>()
-    private val lock = Object()
+    private val snapshots = mutableMapOf<Key, Snapshot>()
+    private val lock = Any()
 
-    @Volatile
-    private var lastRequestedFilter = true
-    @Volatile
-    private var lastPackage = ""
-    @Volatile
-    private var lastActivity = ""
+    @Volatile private var lastRequested = Key(filter = true, compact = true)
+    @Volatile private var lastPackage = ""
+    @Volatile private var lastActivity = ""
 
-    private val executor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "state-cache-rebuild").apply { isDaemon = true }
+    private fun worker(name: String) = Executors.newSingleThreadExecutor { r ->
+        Thread(r, name).apply { isDaemon = true }
     }
-    private val pushExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "state-cache-push").apply { isDaemon = true }
-    }
-    // Physical tree builds run here with a hard timeout: a wedged a11y
-    // binder must never hang an RPC thread or the rebuild loop forever
-    // (the original code bounded reads via A11yReadGate; the fork's
-    // builder initially bypassed it).
-    private val buildExecutor = Executors.newCachedThreadPool { r ->
-        Thread(r, "state-cache-build").apply { isDaemon = true }
-    }
-    @Volatile
-    private var inFlightBuild: Future<JSONObject?>? = null
+
+    private val executor = worker("state-cache-rebuild")
+    private val pushExecutor = worker("state-cache-push")
+    private val buildExecutor = worker("state-cache-build")
+    private var inFlight: Flight? = null // guarded by lock
     private val buildScheduled = AtomicBoolean(false)
-    private val buildRunning = AtomicBoolean(false)
-    private val pendingRebuild = AtomicBoolean(false)
-    @Volatile
-    private var firstDirtyElapsed = 0L
-    @Volatile
-    private var lastBuildEndElapsed = Long.MIN_VALUE / 2
-    @Volatile
-    private var lastPushElapsed = Long.MIN_VALUE / 2
+    @Volatile private var lastBuildEndElapsed = Long.MIN_VALUE / 2
+    @Volatile private var lastPushElapsed = Long.MIN_VALUE / 2
     private val pushScheduled = AtomicBoolean(false)
 
-    /** Test-only: clear cached snapshots and throttle state. */
     fun resetForTest() {
-        inFlightBuild = null
-        synchronized(lock) { snapshots.clear() }
+        synchronized(lock) {
+            inFlight?.future?.cancel(true)
+            inFlight = null
+            snapshots.clear()
+        }
         lastPushElapsed = Long.MIN_VALUE / 2
         lastBuildEndElapsed = Long.MIN_VALUE / 2
+        lastRequested = Key(filter = true, compact = true)
     }
 
-    /** Called from the accessibility service on UI-change events. */
     fun markDirty(packageName: String, activityName: String) {
-        // Ignore our own overlay/UI events: they self-trigger rebuilds in a
-        // continuous storm (observed ~1 STATE_CHANGED/s on device).
         if (packageName.startsWith("com.mobilerun.portal")) return
         if (packageName.isNotEmpty()) lastPackage = packageName
         if (activityName.isNotEmpty()) lastActivity = activityName
         generation.incrementAndGet()
-        if (!reverseConnected()) return
-        scheduleRebuild()
+        if (lastRequested.region == null && reverseConnected()) scheduleRebuild()
     }
 
     private fun scheduleRebuild() {
-        if (buildRunning.get()) {
-            pendingRebuild.set(true)
-            return
-        }
         if (!buildScheduled.compareAndSet(false, true)) return
-        firstDirtyElapsed = clockMs()
         executor.execute {
+            var observed = generation.get()
             try {
-                // Trailing-edge debounce with a maximum wait.
-                while (true) {
-                    val genAtWaitStart = generation.get()
+                val start = clockMs()
+                do {
+                    observed = generation.get()
                     Thread.sleep(DEBOUNCE_MS)
-                    val waited = clockMs() - firstDirtyElapsed
-                    if (generation.get() == genAtWaitStart || waited >= MAX_DEBOUNCE_WAIT_MS) break
+                } while (generation.get() != observed && clockMs() - start < MAX_DEBOUNCE_WAIT_MS)
+                val gap = clockMs() - lastBuildEndElapsed
+                if (gap < MIN_BUILD_GAP_MS) Thread.sleep(MIN_BUILD_GAP_MS - gap)
+                observed = generation.get()
+                if (reverseConnected()) {
+                    val key = lastRequested
+                    // A region is a one-shot query. Don't speculate on it or race it
+                    // with a whole-screen rebuild from a previous request.
+                    if (key.region != null) return@execute
+                    // An explicit read during the debounce may already have satisfied this event.
+                    val covered = synchronized(lock) { snapshots[key]?.generationAtStart == observed }
+                    if (!covered) {
+                        val read = capture(key, fresh = false)
+                        // A joined foreground capture may predate the event.
+                        if (read is Snapshot) observed = read.generationAtStart
+                    }
                 }
-                val sinceLastBuild = clockMs() - lastBuildEndElapsed
-                if (sinceLastBuild < MIN_BUILD_GAP_MS) {
-                    Thread.sleep(MIN_BUILD_GAP_MS - sinceLastBuild)
-                }
-                rebuild(lastRequestedFilter)
-            } catch (e: InterruptedException) {
+            } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             } finally {
                 buildScheduled.set(false)
-                if (pendingRebuild.compareAndSet(true, false) && reverseConnected()) {
-                    scheduleRebuild()
-                }
+                if (generation.get() != observed && lastRequested.region == null && reverseConnected()) scheduleRebuild()
             }
         }
     }
 
-    /** Build live, publish, return snapshot (null if builder unavailable/failed). */
-    fun rebuild(filter: Boolean): Snapshot? {
-        val build = builder ?: return null
-        if (!buildRunning.compareAndSet(false, true)) {
-            // Another build in flight; wait for it to publish.
-            return awaitSnapshot(filter, WAIT_MS)
-        }
-        try {
-            val captureStart = clockMs()
-            val captureGen = generation.get()
-            val combined = buildBounded(build, filter) ?: return null
-            val snapshot = Snapshot(
-                json = combined.toString(),
-                seq = seqCounter.incrementAndGet(),
-                captureStartElapsed = captureStart,
-                publishedElapsed = clockMs(),
-                endGen = captureGen,
-                packageName = lastPackage,
-                activityName = lastActivity,
-            )
-            synchronized(lock) {
-                snapshots[filter] = snapshot
-                lock.notifyAll()
-            }
-            lastBuildEndElapsed = snapshot.publishedElapsed
-            pushStateChanged(snapshot)
-            return snapshot
-        } finally {
-            buildRunning.set(false)
-        }
-    }
-
-    private fun buildBounded(build: (Boolean) -> JSONObject?, filter: Boolean): JSONObject? {
-        inFlightBuild?.let { if (!it.isDone) return null } // previous build wedged; don't pile up
-        val future = buildExecutor.submit(Callable { build(filter) })
-        inFlightBuild = future
-        return try {
-            future.get(BUILD_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        } catch (e: TimeoutException) {
-            runCatching { Log.w(TAG, "state rebuild timed out; serving stale/fallback") }
-            null
-        } catch (e: Exception) {
-            runCatching { Log.w(TAG, "state rebuild failed: ${e.message}") }
-            null
-        }
-    }
-
-    private fun awaitSnapshot(filter: Boolean, waitMs: Long): Snapshot? {
-        val deadline = clockMs() + waitMs
-        synchronized(lock) {
-            var snap = snapshots[filter]
-            while (snap == null || !isServable(snap)) {
-                val remaining = deadline - clockMs()
-                if (remaining <= 0) break
-                lock.wait(remaining)
-                snap = snapshots[filter]
-            }
-            return snap
-        }
-    }
-
-    private fun isDirty(snap: Snapshot): Boolean = generation.get() != snap.endGen
+    private fun isDirty(snap: Snapshot): Boolean = generation.get() != snap.generationAtStart
 
     private fun isServable(snap: Snapshot): Boolean {
-        val now = clockMs()
-        if (now - snap.publishedElapsed > RESIDENCE_TTL_MS) return false
-        if (isDirty(snap) && now - snap.publishedElapsed > DIRTY_GRACE_MS) return false
-        return true
+        val age = clockMs() - snap.publishedElapsed
+        return age <= if (isDirty(snap)) DIRTY_GRACE_MS else RESIDENCE_TTL_MS
     }
 
-    /**
-     * Serve state JSON for [filter]. Returns null when no snapshot exists and
-     * a rebuild could not produce one (caller falls back to the live path).
-     * With [fresh], always builds live and returns null on build failure so
-     * the caller surfaces an error instead of stale data.
-     */
-    fun serve(filter: Boolean, fresh: Boolean): JSONObject? {
-        lastRequestedFilter = filter
-        if (fresh) {
-            val requestTime = clockMs()
-            var snap = rebuild(filter) ?: return null
-            if (snap.captureStartElapsed < requestTime) {
-                // Joined an in-flight capture that predates this request;
-                // build once more so verification sees post-request state.
-                snap = rebuild(filter) ?: return null
+    fun serve(filter: Boolean, fresh: Boolean, compact: Boolean = false, region: StateRegion? = null): Read {
+        val key = Key(filter, compact, region)
+        lastRequested = key
+        if (!fresh && region == null) {
+            val cached = synchronized(lock) { snapshots[key] }
+            if (cached != null && isServable(cached)) {
+                trace("stage=cache ageMs=${clockMs() - cached.publishedElapsed}")
+                return cached
             }
-            return augment(snap)
         }
-        val cached = synchronized(lock) { snapshots[filter] }
-        if (cached != null && isServable(cached)) return augment(cached)
-        scheduleRebuild()
-        val rebuilt = awaitSnapshot(filter, if (cached != null) STALE_WAIT_MS else WAIT_MS)
-        if (rebuilt != null && (isServable(rebuilt) || rebuilt !== cached)) {
-            return augment(rebuilt)
+        val read = capture(key, fresh)
+        val result = if (fresh && read is Snapshot && read.partial != null) {
+            Failure("fresh_state_incomplete_${read.partial}")
+        } else {
+            read
         }
-        // Explicitly stale fallback (flagged cacheDirty) rather than blocking.
-        return cached?.let { augment(it) }
+        if (result is Failure) trace("stage=${result.reason}")
+        return result
     }
 
-    private fun augment(snap: Snapshot): JSONObject {
-        val now = clockMs()
-        return JSONObject(snap.json).apply {
-            put("cacheSeq", snap.seq)
-            put("cacheAgeMs", now - snap.captureStartElapsed)
-            put("cacheDirty", isDirty(snap))
-            put("cacheCaptureMs", snap.publishedElapsed - snap.captureStartElapsed)
+    private fun capture(key: Key, fresh: Boolean): Read {
+        // Waiting for an older capture and starting a fresh one share ONE deadline.
+        val start = System.nanoTime()
+        while (true) {
+            val remaining = WAIT_MS - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+            if (remaining <= 0) return Failure("state_wait_timeout")
+            var owner = false
+            val flight = synchronized(lock) {
+                inFlight?.takeUnless { it.future.isDone } ?: run {
+                    val build = builder ?: return Failure("state_unavailable")
+                    val budget = StateReadBudget(key.compact, region = key.region)
+                    owner = true
+                    val future = buildExecutor.submit<Read> { buildSnapshot(build, key, budget) }
+                    Flight(key, budget, future).also { inFlight = it }
+                }
+            }
+            val budget = flight.budget
+            val wait = minOf(remaining, StateReadBudget.BUILD_MS - budget.elapsedMs)
+            val result = try {
+                flight.future.get(wait.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+            } catch (_: TimeoutException) {
+                trace("stage=wait_timeout ${budget.progress()}")
+                // Never cancel a real capture: cancellation would release its
+                // slot even if the underlying Binder call was still blocked.
+                return Failure("state_timeout_${budget.stage}")
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return Failure("state_interrupted")
+            } catch (_: Exception) {
+                trace("stage=build_failed ${budget.progress()}")
+                return Failure("state_failed_${budget.stage}")
+            }
+            if (owner || (!fresh && flight.key == key)) return result
+            // A different variant or a pre-request capture cannot verify fresh state.
         }
+    }
+
+    private fun buildSnapshot(
+        build: (Boolean, StateReadBudget) -> JSONObject?,
+        key: Key,
+        budget: StateReadBudget,
+    ): Read {
+        val start = clockMs()
+        val startGen = generation.get()
+        try {
+            val combined = build(key.filter, budget)
+            if (budget.elapsedMs >= StateReadBudget.BUILD_MS) return Failure("state_timeout_${budget.stage}")
+            val partial = budget.partialReason
+            if (combined == null) return Failure(partial ?: "state_no_root")
+            key.region?.let { combined.put("region", it.toJson()) }
+            val outputCount = combined.optJSONArray("nodes")?.length()
+            if (partial != null && key.compact && outputCount == 0) {
+                return Failure("state_empty_$partial")
+            }
+            budget.stage = "encode"
+            val json = combined.toString()
+            val limit = if (key.compact) MAX_COMPACT_BYTES else MAX_FULL_BYTES
+            if (json.length > limit || json.toByteArray().size > limit) {
+                return Failure("state_payload_limit")
+            }
+            if (budget.elapsedMs >= StateReadBudget.BUILD_MS) return Failure("state_timeout_encode")
+            val snap = Snapshot(
+                json, seqCounter.incrementAndGet(), start, clockMs(), startGen,
+                lastPackage, lastActivity, partial,
+            )
+            // Partial trees are useful to this reader only. Never overwrite a
+            // complete snapshot or notify verification clients about a partial.
+            // Never accumulate arbitrary rectangles or publish one as a full-screen update.
+            if (partial == null && key.region == null) {
+                synchronized(lock) { snapshots[key] = snap }
+                pushStateChanged(snap)
+            }
+            budget.stage = "complete"
+            if (outputCount != null) trace("stage=compact outputNodes=$outputCount")
+            return snap
+        } finally {
+            lastBuildEndElapsed = clockMs()
+            trace("stage=${budget.partialReason ?: "build"} ${budget.progress()}${budget.completedTimings()}")
+        }
+    }
+
+    private fun trace(message: String) {
+        runCatching { Log.d(TAG, message) }
     }
 
     private fun pushStateChanged(snap: Snapshot) {
@@ -302,7 +288,7 @@ object StateCache {
         pushExecutor.execute {
             try {
                 Thread.sleep(PUSH_MIN_GAP_MS - sinceLast)
-                val latest = synchronized(lock) { snapshots[lastRequestedFilter] }
+                val latest = synchronized(lock) { snapshots[lastRequested] }
                 if (latest != null && latest.seq > snap.seq) emitPush(latest) else emitPush(snap)
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()

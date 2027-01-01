@@ -4,6 +4,7 @@ internal enum class WebSocketDispatchBucket {
     SIGNALING,
     LIGHTWEIGHT,
     COMMAND,
+    STATE,
     INSTALL,
     SMS,
     LOCATION,
@@ -12,6 +13,7 @@ internal enum class WebSocketDispatchBucket {
 internal object WebSocketDispatchPolicy {
     fun bucketForNormalizedMethod(normalizedMethod: String): WebSocketDispatchBucket {
         return when {
+            normalizedMethod == "state" -> WebSocketDispatchBucket.STATE
             normalizedMethod == "install" -> WebSocketDispatchBucket.INSTALL
             normalizedMethod.startsWith("sms/") -> WebSocketDispatchBucket.SMS
             // Waits up to 10 s for a fix, so it must not hold up commands.
@@ -29,6 +31,7 @@ internal object WebSocketDispatchPolicy {
      */
     fun requiresOriginSocket(bucket: WebSocketDispatchBucket): Boolean =
         bucket == WebSocketDispatchBucket.COMMAND ||
+            bucket == WebSocketDispatchBucket.STATE ||
             bucket == WebSocketDispatchBucket.INSTALL ||
             bucket == WebSocketDispatchBucket.SMS ||
             bucket == WebSocketDispatchBucket.LOCATION
